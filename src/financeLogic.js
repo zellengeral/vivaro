@@ -79,7 +79,7 @@ export function emptyFinance() {
   return {
     currency: "EUR",
     accounts: [], cards: [], categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
-    transactions: [], recurrences: [], budgets: [], goals: [], goalDeposits: [],
+    transactions: [], recurrences: [], budgets: [], goals: [], goalDeposits: [], catRules: [],
   };
 }
 
@@ -88,7 +88,7 @@ export function normalizeFinance(f) {
   if (!f || typeof f !== "object") return base;
   const arr = (k) => (Array.isArray(f[k]) ? f[k] : base[k]);
   return { ...base, ...f, currency: f.currency || "EUR", accounts: arr("accounts"), cards: arr("cards"), categories: Array.isArray(f.categories) && f.categories.length ? f.categories : base.categories,
-    transactions: arr("transactions"), recurrences: arr("recurrences"), budgets: arr("budgets"), goals: arr("goals"), goalDeposits: arr("goalDeposits") };
+    transactions: arr("transactions"), recurrences: arr("recurrences"), budgets: arr("budgets"), goals: arr("goals"), goalDeposits: arr("goalDeposits"), catRules: Array.isArray(f.catRules) ? f.catRules.filter((r) => r && r.key && r.categoryId) : [] };
 }
 
 /* ------------------------------ saldos ------------------------------ */
@@ -288,7 +288,8 @@ export function mergeFinance(fin, incoming) {
   return { ...fin, currency: fin.currency || inc.currency,
     accounts: mergeBy(fin.accounts, inc.accounts), cards: mergeBy(fin.cards, inc.cards), categories: mergeBy(fin.categories, inc.categories),
     transactions: mergeBy(fin.transactions, inc.transactions), recurrences: mergeBy(fin.recurrences, inc.recurrences),
-    budgets: mergeBy(fin.budgets, inc.budgets), goals: mergeBy(fin.goals, inc.goals), goalDeposits: mergeBy(fin.goalDeposits, inc.goalDeposits) };
+    budgets: mergeBy(fin.budgets, inc.budgets), goals: mergeBy(fin.goals, inc.goals), goalDeposits: mergeBy(fin.goalDeposits, inc.goalDeposits),
+    catRules: [...(fin.catRules || []), ...inc.catRules.filter((r) => !(fin.catRules || []).some((x) => x.key === r.key))] };
 }
 
 /* ------------------------------ análise e importação ------------------------------ */
@@ -352,15 +353,69 @@ export function parseCsv(text) {
 }
 
 // Cria transações numa conta; ignora duplicados (mesma data+valor+descrição+conta).
-export function importCsvRows(fin, rows, accountId, categoryId = null) {
+export function importCsvRows(fin, rows, accountId) {
   const seen = new Set(fin.transactions.filter((x) => x.accountId === accountId).map((x) => `${x.date}|${x.type === "income" ? x.amountCents : -x.amountCents}|${x.description}`));
-  let next = fin, added = 0, dup = 0;
+  let next = fin, added = 0, dup = 0, categorized = 0;
   rows.forEach((r) => {
     const k = `${r.date}|${r.cents}|${r.description}`;
     if (seen.has(k)) { dup++; return; }
     seen.add(k);
-    next = addTransaction(next, { type: r.cents > 0 ? "income" : "expense", amountCents: Math.abs(r.cents), date: r.date, accountId, description: r.description, categoryId: null, status: r.date > todayISO() ? "planned" : "done" });
+    const kind = r.cents > 0 ? "income" : "expense";
+    const cat = suggestCategory(next, r.description, kind);
+    if (cat) categorized++;
+    next = addTransaction(next, { type: kind, amountCents: Math.abs(r.cents), date: r.date, accountId, description: r.description, categoryId: cat, status: r.date > todayISO() ? "planned" : "done" });
     added++;
   });
-  return { fin: next, added, dup };
+  return { fin: next, added, dup, categorized };
+}
+
+
+/* ------------------------------ categorias que aprendem ------------------------------ */
+const STOP = new Set(["compra", "compras", "pagamento", "pag", "mb", "way", "de", "da", "do", "das", "dos", "em", "no", "na", "ref", "pos", "cartao", "card", "transferencia", "trf", "debito", "credito", "dd", "sepa", "loja", "lda", "sa", "unipessoal", "e", "a", "o", "para", "com"]);
+// "COMPRA 1234 CONTINENTE MODELO LISBOA" → "continente modelo"
+export function normMerchant(desc) {
+  const t = String(desc || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z\s&.]/g, " ").replace(/[.]/g, " ");
+  return t.split(/\s+/).filter((w) => w && w.length > 1 && !STOP.has(w)).slice(0, 2).join(" ");
+}
+const BUILTIN = [
+  ["c-food-market", "continente pingo doce lidl auchan minipreco mini preco intermarche aldi leclerc apolonia el corte ingles supermercado mercado froiz"],
+  ["c-food-rest", "mcdonald mcdonalds burger king kfc telepizza pizza restaurante cafe pastelaria starbucks glovo ubereats uber eats bolt food padaria takeaway sushi"],
+  ["c-transport-fuel", "galp repsol bp prio cepsa combustivel gasolina gasoleo"],
+  ["c-transport-pub", "metro carris cp comboios fertagus transtejo navegante andante"],
+  ["c-transport", "uber bolt viaverde via verde portagem parque estacionamento emel taxi"],
+  ["c-home-util", "edp endesa iberdrola epal aguas agua gas natural goldenergy luz"],
+  ["c-home-net", "nos meo vodafone nowo digi internet telemovel telefone"],
+  ["c-home-rent", "renda condominio prestacao hipoteca"],
+  ["c-health", "farmacia wells clinica hospital dentista cuf lusiadas medico consulta saude optica"],
+  ["c-leisure", "netflix spotify hbo disney cinema steam youtube playstation xbox teatro ginasio fitness"],
+  ["c-shop", "amazon zara h&m ikea worten fnac aliexpress wish decathlon leroy merlin primark mango"],
+  ["c-edu", "udemy escola universidade propinas livraria bertrand coursera curso"],
+  ["c-salary", "salario vencimento ordenado"],
+];
+function builtinCategory(desc) {
+  const text = ` ${String(desc || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z&\s]/g, " ").replace(/\s+/g, " ")} `;
+  for (const [cat, words] of BUILTIN) {
+    // palavras de várias partes ("pingo doce") casam como expressão; as simples casam por palavra inteira
+    const list = words.match(/[a-z&]+(?: (?:doce|king|eats|food|mini|verde|natural|merlin|ingles|corte|leclerc)(?![a-z]))?/g) || [];
+    for (const w of list) if (text.includes(` ${w} `)) return cat;
+  }
+  return null;
+}
+// Sugere uma categoria: 1.º as regras aprendidas com o utilizador, depois as regras incluídas. Só devolve categorias que existem e são do tipo certo.
+export function suggestCategory(fin, desc, kind = "expense") {
+  const key = normMerchant(desc); if (!key) return null;
+  const valid = (id) => { const c = id && fin.categories.find((x) => x.id === id); return c && c.kind === kind ? id : null; };
+  const rules = fin.catRules || [];
+  const hit = rules.find((r) => r.key === key) || rules.find((r) => key.startsWith(r.key + " ") || r.key.startsWith(key + " ") || r.key.split(" ")[0] === key.split(" ")[0] && r.key.split(" ").length === 1);
+  if (hit && valid(hit.categoryId)) return hit.categoryId;
+  return valid(builtinCategory(desc));
+}
+// Regista que "esta descrição" pertence a "esta categoria" (a última escolha do utilizador vence).
+export function learnCategory(fin, desc, categoryId) {
+  const key = normMerchant(desc); if (!key || !categoryId) return fin;
+  const rules = fin.catRules || [];
+  const prev = rules.find((r) => r.key === key);
+  if (prev && prev.categoryId === categoryId) return fin;
+  const next = [...rules.filter((r) => r.key !== key), { key, categoryId, n: prev ? prev.n + 1 : 1 }];
+  return { ...fin, catRules: next.slice(-300) };
 }

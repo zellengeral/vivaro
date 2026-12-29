@@ -39,3 +39,36 @@ test("importCsvRows ignora duplicados e é idempotente", () => {
   assert.equal(r2.fin.transactions.length, 2);
   assert.equal(r1.fin.transactions.find((x) => x.description === "Café").type, "expense");
 });
+
+test("normMerchant limpa ruído bancário", () => {
+  assert.equal(F.normMerchant("COMPRA 1234 CONTINENTE MODELO LISBOA"), "continente modelo");
+  assert.equal(F.normMerchant("Pagamento MB WAY Café Águia"), "cafe aguia");
+});
+test("suggestCategory: regras incluídas, aprendidas e tipo certo", () => {
+  const f = F.emptyFinance();
+  assert.equal(F.suggestCategory(f, "Pingo Doce Oeiras"), "c-food-market");
+  assert.equal(F.suggestCategory(f, "GALP Castanheira"), "c-transport-fuel");
+  assert.equal(F.suggestCategory(f, "Netflix.com"), "c-leisure");
+  assert.equal(F.suggestCategory(f, "Salário Dezembro", "income"), "c-salary");
+  assert.equal(F.suggestCategory(f, "Salário Dezembro", "expense"), null);
+  assert.equal(F.suggestCategory(f, "xyz desconhecido"), null);
+  assert.equal(F.suggestCategory(f, "Metro Lisboa"), "c-transport-pub");
+});
+test("learnCategory: aprende, substitui e sobrepõe as regras incluídas", () => {
+  let f = F.emptyFinance();
+  f = F.learnCategory(f, "Padaria Ribeiro 123", "c-food-market");
+  assert.equal(F.suggestCategory(f, "PADARIA RIBEIRO 987"), "c-food-market");
+  f = F.learnCategory(f, "Padaria Ribeiro", "c-food-rest");
+  assert.equal(F.suggestCategory(f, "padaria ribeiro"), "c-food-rest"); assert.equal(f.catRules.length, 1);
+  f = F.learnCategory(f, "Continente", "c-shop"); assert.equal(F.suggestCategory(f, "continente bom dia"), "c-shop");
+  assert.equal(F.learnCategory(f, "", "c-shop"), f);
+  assert.equal(F.normalizeFinance(JSON.parse(JSON.stringify(f))).catRules.length, 2);
+});
+test("importCsvRows categoriza automaticamente", () => {
+  let f = F.emptyFinance(); f.accounts = [{ id: "a", name: "C", openingCents: 0 }];
+  const r = F.importCsvRows(f, [{ date: "2026-03-05", description: "Continente Colombo", cents: -2500 }, { date: "2026-03-06", description: "Vencimento", cents: 100000 }, { date: "2026-03-07", description: "Coisa estranha", cents: -100 }], "a");
+  assert.equal(r.categorized, 2);
+  assert.equal(r.fin.transactions.find((x) => x.description === "Continente Colombo").categoryId, "c-food-market");
+  assert.equal(r.fin.transactions.find((x) => x.description === "Vencimento").categoryId, "c-salary");
+  assert.equal(r.fin.transactions.find((x) => x.description === "Coisa estranha").categoryId, null);
+});

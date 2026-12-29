@@ -12,6 +12,12 @@ APP = AND / "app"
 if not APP.exists():
     sys.exit("Pasta android/app não encontrada — corra primeiro: npx cap add android")
 
+# Extras (embeddings no telemóvel + Health Connect). `--no-extras` ou VIVARO_EXTRAS=0 gera o APK sem eles (plano B do workflow).
+EXTRAS = "--no-extras" not in sys.argv and os.environ.get("VIVARO_EXTRAS", "1") != "0"
+KOTLIN_VERSION = "2.0.21"
+HC_VERSION = "1.1.0"
+MEDIAPIPE_VERSION = "0.10.21"
+
 pkg = json.loads((ROOT / "capacitor.config.json").read_text())["appId"]
 java_dir = APP / "src/main/java" / Path(*pkg.split("."))
 java_dir.mkdir(parents=True, exist_ok=True)
@@ -21,6 +27,19 @@ for f in sorted((NATIVE / "android").glob("*.java")):
     text = f.read_text().replace("__PKG__", pkg)
     (java_dir / f.name).write_text(text)
     print("java ->", java_dir / f.name)
+
+# 1b) Extras nativos (Kotlin/Java) e registo dos plugins no MainActivity
+main = java_dir / "MainActivity.java"
+if EXTRAS:
+    for f in sorted((NATIVE / "extras").glob("*")):
+        (java_dir / f.name).write_text(f.read_text().replace("__PKG__", pkg))
+        print("extra ->", java_dir / f.name)
+    reg = "        registerPlugin(EmbedderPlugin.class);\n        registerPlugin(HealthConnectPlugin.class);"
+else:
+    for n in ("EmbedderPlugin.java", "HealthConnectPlugin.kt"):
+        (java_dir / n).unlink(missing_ok=True)
+    reg = ""
+main.write_text(main.read_text().replace("//__EXTRA_PLUGINS__", reg))
 
 # 2) AndroidManifest.xml
 mf_path = APP / "src/main/AndroidManifest.xml"
@@ -73,6 +92,52 @@ if "KeepAliveService" not in mf:
     mf = mf.replace("</manifest>", perms + "</manifest>", 1)
     mf_path.write_text(mf)
     print("manifest atualizado")
+
+# 2b) Manifest dos extras: permissões de leitura do Health Connect + ecrãs de justificação exigidos pelo Android
+mf = mf_path.read_text()
+if EXTRAS and "health.READ_STEPS" not in mf:
+    hperms = """
+    <!-- Vivaro: Health Connect (só leitura) -->
+    <uses-permission android:name="android.permission.health.READ_WEIGHT" />
+    <uses-permission android:name="android.permission.health.READ_STEPS" />
+    <uses-permission android:name="android.permission.health.READ_SLEEP" />
+    <queries><package android:name="com.google.android.apps.healthdata" /></queries>
+"""
+    halias = """
+        <activity-alias android:name="PermissionsRationaleActivity" android:exported="true" android:targetActivity=".MainActivity">
+            <intent-filter><action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" /></intent-filter>
+        </activity-alias>
+        <activity-alias android:name="ViewPermissionUsageActivity" android:exported="true" android:targetActivity=".MainActivity" android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity-alias>
+"""
+    mf = mf.replace("</application>", halias + "    </application>", 1).replace("</manifest>", hperms + "</manifest>", 1)
+    mf_path.write_text(mf); print("manifest: Health Connect")
+
+# 2c) Gradle dos extras (Kotlin, MediaPipe, Health Connect, minSdk 26)
+if EXTRAS:
+    top = AND / "build.gradle"; t0 = top.read_text()
+    if "kotlin-gradle-plugin" not in t0:
+        t1 = re.sub(r"(classpath\s+['\"]com\.android\.tools\.build:gradle:[^'\"]+['\"])", r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:" + KOTLIN_VERSION + "'", t0, count=1)
+        if t1 == t0: sys.exit("android/build.gradle com formato inesperado (classpath do Android Gradle Plugin não encontrado)")
+        top.write_text(t1); print("gradle: plugin Kotlin")
+    app_g = APP / "build.gradle"; g0 = app_g.read_text()
+    if "kotlin-android" not in g0:
+        g1 = re.sub(r"(apply plugin: ['\"]com\.android\.application['\"])", r"\1\napply plugin: 'kotlin-android'", g0, count=1)
+        g1 = re.sub(r"\nandroid \{", "\nandroid {\n    kotlinOptions { jvmTarget = '21' }\n    androidResources { noCompress 'tflite', 'task' }", g1, count=1)
+        g1 = re.sub(r"\ndependencies \{", f"""\ndependencies {{
+    implementation 'com.google.mediapipe:tasks-text:{MEDIAPIPE_VERSION}'
+    implementation 'androidx.health.connect:connect-client:{HC_VERSION}'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'""", g1, count=1)
+        if "kotlin-android" not in g1 or "tasks-text" not in g1 or "kotlinOptions" not in g1: sys.exit("app/build.gradle com formato inesperado")
+        app_g.write_text(g1); print("gradle: dependências dos extras")
+    vg0 = AND / "variables.gradle"
+    if vg0.exists():
+        v = vg0.read_text(); v2 = re.sub(r"minSdkVersion\s*=\s*\d+", "minSdkVersion = 26", v)
+        if v2 != v: vg0.write_text(v2); print("minSdkVersion = 26 (exigido pelo Health Connect)")
 
 # 3) targetSdk 34 (evita o modo edge-to-edge obrigatório do Android 15 no WebView)
 vg = AND / "variables.gradle"

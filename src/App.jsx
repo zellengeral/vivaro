@@ -19,12 +19,18 @@ import TodayView from "./Today.jsx";
 import { sanitizeLink, applyLink } from "./bridge.js";
 import { syncTasks } from "./taskSync.js";
 import { recordMed } from "./medLogic.js";
-import { safeSet, markBackup, aiEnabled, encryptJson, decryptJson, SCHEMA_VERSION } from "./safety.js";
+import { planMeals, parseDiet } from "./mealPlanner.js";
+import { parseQuick } from "./quickParse.js";
+import { safeSet, markBackup, aiEnabled, encryptJson, decryptJson, SCHEMA_VERSION, hashKey, cacheGet, cachePut, bumpAiUsage, bumpLocal } from "./safety.js";
+import { answerLocal, completionQuery } from "./intents.js";
+import { findTemplate, learnTemplate, templateResult, templateCandidates } from "./templates.js";
+import { bestSemantic } from "./semantic.js";
+import { applyHabitTime } from "./habits.js";
 import { StatusBanners, SecuritySection } from "./SafetyUI.jsx";
 import { notify, askConfirm, askInput } from "./dialogs.jsx";
 import { GOALS_KEY, normalizeGoals, mergeGoals } from "./goalsLogic.js";
 import { WellnessSub, SUBMODULES, normalizeHx, mergeHx } from "./Wellness.jsx";
-import { FIN_KEY, goalSaved, normalizeFinance, mergeFinance, emptyFinance, addTransaction, todayISO, isoOf } from "./financeLogic.js";
+import { FIN_KEY, goalSaved, suggestCategory, normalizeFinance, mergeFinance, emptyFinance, addTransaction, todayISO, isoOf } from "./financeLogic.js";
 import { LANGS, t, setLang, detectLang, locale, voiceLang, langInfo, hydrationTips } from "./i18n.js";
 
 setLang(detectLang());
@@ -93,6 +99,18 @@ const DARK_PALETTE = {
 // the active theme, so every component below stays theme-agnostic.
 const C = Object.fromEntries(Object.keys(LIGHT_PALETTE).map((k) => [k, `var(--v-${k})`]));
 
+// As variáveis vão para o <html>: assim também funcionam fora da árvore da App (diálogos, ecrã do PIN).
+export function applyThemeVars(theme) {
+  try { const st = document.documentElement.style; Object.entries(cssVarsFor(theme)).forEach(([k, v]) => st.setProperty(k, v)); } catch (e) { /* SSR */ }
+}
+export function initialTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
+  } catch (e) { /* ignore */ }
+  return "light";
+}
 function cssVarsFor(theme) {
   const palette = theme === "dark" ? DARK_PALETTE : LIGHT_PALETTE;
   const vars = {};
@@ -397,6 +415,7 @@ async function callGeminiOnce(prompt, model, useThinking = true, opts = {}) {
     throw new Error(`Erro ao consultar a IA (${res.status}).`);
   }
   const data = await res.json();
+  bumpAiUsage(opts.fn);
   return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
 }
 
@@ -430,6 +449,7 @@ async function streamGemini(prompt, opts, onText) {
     }),
   });
   if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
+  bumpAiUsage(opts.fn);
   const reader = res.body.getReader(); const dec = new TextDecoder();
   let buf = "", text = "";
   for (;;) {
@@ -453,10 +473,15 @@ async function generateWithFallback(prompt, opts = {}) {
   const candidates = workingGeminiModel
     ? [workingGeminiModel, ...GEMINI_MODEL_CANDIDATES.filter((m) => m !== workingGeminiModel)]
     : GEMINI_MODEL_CANDIDATES;
+  // Cache: o mesmo pedido (texto + instruções + formato) reutiliza a resposta guardada → sem custo nem quota.
+  const cacheable = !opts.image && !opts.noCache;
+  const ckey = cacheable ? hashKey(`${prompt}\u0001${opts.system || ""}\u0001${JSON.stringify(opts.schema || null)}\u0001${opts.maxTokens || 0}`) : null;
+  if (ckey) { const hit = cacheGet(ckey); if (hit) { bumpLocal("cache"); return hit; } }
   let lastErr = null;
   for (const model of candidates) {
     try {
       const raw = await callWithRetry(prompt, model, opts);
+      if (ckey) cachePut(ckey, raw);
       workingGeminiModel = model;
       try { localStorage.setItem("vivaro:geminiModel", model); } catch (e) { /* ignore */ }
       return raw;
@@ -478,15 +503,27 @@ const MEAL_SCHEMA = {
   }, required: ["slot", "name", "kcal", "ingredients"] } } }, required: ["day", "meals"] } } },
   required: ["days"],
 };
-// Gera o cardápio em blocos de 6 dias, em paralelo (mais rápido e com menos risco de resposta cortada). Cada ingrediente leva quantidade.
-async function generateMealPlan({ kcalTarget, days, note }) {
+// Cardápio local (biblioteca do Vivaro): instantâneo e sem custo. A IA só entra se o pedido tiver texto livre que a biblioteca não entende.
+async function generateMealPlan({ kcalTarget, days, note = "", mode = "auto", diets = [] }) {
+  const parsed = parseDiet(note);
+  const allDiets = [...new Set([...(diets || []), ...parsed.diets])];
+  const wantAI = mode === "ai" || (mode === "auto" && parsed.unknown);
+  if (wantAI && aiReady()) {
+    try { return await generateMealPlanAI({ kcalTarget, days, note: [note, allDiets.length ? `Restrições: ${allDiets.join(", ")}` : ""].filter(Boolean).join(". ") }); }
+    catch (e) { if (mode === "ai") throw e; /* auto: cai para o plano local */ }
+  }
+  bumpLocal("cardapio");
+  return { id: uid(), createdAt: new Date().toISOString(), kcalTarget, withQuantities: true, source: "local", days: planMeals({ kcalTarget, days, diets: allDiets }) };
+}
+// Gera o cardápio com IA em blocos de 6 dias, em paralelo (mais rápido e com menos risco de resposta cortada). Cada ingrediente leva quantidade.
+async function generateMealPlanAI({ kcalTarget, days, note }) {
   const CHUNK = 6;
   const parseJson = (raw) => { try { return JSON.parse(raw.trim().replace(/^```json\s*|^```\s*|```$/gi, "").trim()); } catch (e) { const a = raw.indexOf("{"), b = raw.lastIndexOf("}"); if (a !== -1 && b > a) { try { return JSON.parse(raw.slice(a, b + 1)); } catch (e2) { return null; } } return null; } };
   const jobs = [];
   for (let start = 0; start < days; start += CHUNK) jobs.push({ start, n: Math.min(CHUNK, days - start) });
   const results = await Promise.all(jobs.map(async ({ start, n }, idx) => {
     const system = `És um assistente de planeamento alimentar. Cria o cardápio dos dias ${start + 1} a ${start + n} (de um plano de ${days} dias), saudável, variado, simples de cozinhar e com ingredientes comuns, em ${langInfo().ai}. Cada dia tem 4 refeições (breakfast, lunch, snack, dinner) cuja soma de calorias fica a ±5% de ${kcalTarget} kcal. Cada refeição lista TODOS os ingredientes com QUANTIDADE precisa em unidades caseiras ou gramas (ex.: "150 g", "2 unidades", "1 colher de sopa", "200 ml"). Nomes de prato curtos; não repitas o prato principal em dias consecutivos; varia proteínas e acompanhamentos (bloco ${idx + 1} de ${jobs.length}). Não dês conselhos médicos. Responde só com JSON conforme o esquema; "day" é o número do dia no plano (${start + 1} a ${start + n}).`;
-    const raw = await generateWithFallback(`META: ${kcalTarget} kcal/dia\nDIAS: ${start + 1} a ${start + n}\nPREFERÊNCIAS/NOTAS: ${note || "(nenhuma)"}`, { system, schema: MEAL_SCHEMA, maxTokens: 8000 });
+    const raw = await generateWithFallback(`META: ${kcalTarget} kcal/dia\nDIAS: ${start + 1} a ${start + n}\nPREFERÊNCIAS/NOTAS: ${note || "(nenhuma)"}`, { system, schema: MEAL_SCHEMA, maxTokens: 8000, fn: "cardapio" });
     const data = parseJson(raw);
     if (!data || !Array.isArray(data.days) || !data.days.length) throw new Error("A IA não devolveu um plano válido. Tente novamente.");
     return data.days.slice(0, n).map((d, i) => ({ idx: start + i, meals: d.meals }));
@@ -519,10 +556,16 @@ function partialSubtasks(text) {
   let x; while ((x = re.exec(text))) { try { out.push(JSON.parse(`"${x[1]}"`)); } catch (e) { out.push(x[1]); } if (x[2] === "]") break; }
   return out;
 }
-async function structureTask({ title, description, category }, onPartial) {
+async function structureTask({ title, description, category }, onPartial, { forceAI = false, template = null } = {}) {
+  if (!forceAI) { const tp = template || findTemplate(title); if (tp) { bumpLocal("modelo"); return templateResult(tp); } }
+  const result = await structureTaskAI({ title, description, category }, onPartial);
+  learnTemplate(title, result); // a IA ensina a app: da próxima vez este tipo de tarefa não precisa de IA
+  return result;
+}
+async function structureTaskAI({ title, description, category }, onPartial) {
   const system = `Transformas uma tarefa vaga em passos executáveis. Devolve: 3 a 6 subtarefas curtas, concretas, por ordem (verbo no início); quadrant de Eisenhower (1 urgente+importante, 2 importante, 3 urgente, 4 nenhum); dueInDays realista (0 se não houver urgência); reminderHoursBefore opcional; description de 1 frase só se a tarefa não tiver. Idioma: ${langInfo().ai}. Só JSON.`;
   const prompt = `TAREFA: ${title}\nDESCRIÇÃO: ${description || "-"}\nÁREA: ${category || "pessoal"}\nHoje: ${new Date().toISOString().slice(0, 10)}`;
-  const opts = { system, schema: TASK_SCHEMA, maxTokens: 700 };
+  const opts = { system, schema: TASK_SCHEMA, maxTokens: 700, fn: "tarefa" };
   let raw = "";
   try { raw = await streamGemini(prompt, opts, onPartial ? (txt) => onPartial(partialSubtasks(txt)) : null); }
   catch (e) { raw = await generateWithFallback(prompt, opts); } // sem streaming/modelo indisponível: caminho normal com fallback
@@ -573,7 +616,7 @@ async function structureGoal({ title, context, deadline, area }) {
 
 LIGAÇÕES ENTRE MÓDULOS (campo opcional "link" numa ação; no máximo 1 por ação; só quando faz mesmo sentido, nunca para todas): módulos e ações permitidas — saude_hidratacao/set_daily_goal {goalMl}: meta diária de água em ml; saude_nutricao/meal_plan {kcalTarget, days, note}: plano de cardápio de 7 a 30 dias com meta calórica diária (nunca abaixo de 1200 kcal; sem défices extremos; não substitui um nutricionista); financas_despesa/planned_expense {amount, name, category, dateOffsetDays}: despesa prevista (valor na moeda do utilizador); financas_orcamento/set_budget {category, amount}: teto mensal numa categoria (Alimentação, Casa, Transporte, Saúde, Lazer, Educação, Compras); financas_meta/create_savings_goal {name, amount, dateOffsetDays}: cofrinho; tarefas/recurring_task {name, every, note}: hábito repetido (daily, weekly, monthly). Preenche só os campos do payload_data usados por essa ação e usa valores realistas; se nenhuma ligação servir, omite "link". Escreve todos os textos em ${langInfo().ai}. Responde apenas com JSON conforme o esquema.`;
   const prompt = `OBJETIVO FINAL: ${title}\nÁREA: ${area === "profissional" ? "profissional" : "pessoal"}\nPRAZO TOTAL: ${daysTotal} dias${deadline ? ` (até ${deadline})` : " (sugerido)"}\nCONTEXTO DO UTILIZADOR: ${context || "(nenhum)"}\nData de hoje: ${new Date().toISOString().slice(0, 10)}`;
-  const raw = await generateWithFallback(prompt, { system, schema: GOAL_SCHEMA, maxTokens: 4000, think: true });
+  const raw = await generateWithFallback(prompt, { system, schema: GOAL_SCHEMA, maxTokens: 4000, think: true, fn: "objetivo" });
   let data = null;
   try { data = JSON.parse(raw.trim().replace(/^```json\s*|^```\s*|```$/gi, "").trim()); } catch (e) {
     const a = raw.indexOf("{"), b = raw.lastIndexOf("}");
@@ -629,7 +672,7 @@ ${buildTasksContext(tasks)}
 
 PERGUNTA: ${question}`;
 
-  const raw = await generateWithFallback(prompt);
+  const raw = await generateWithFallback(prompt, { fn: "assistente" });
 
   return parseAIResponse(raw);
 }
@@ -873,7 +916,7 @@ function AboutModal({ onClose }) {
 const AI_CHAT_HISTORY_KEY = "vivaro:aiChatHistory";
 const AI_GREETING = { role: "ai", get text() { return t("Olá! Pergunte sobre suas tarefas, peça ajuda pra resolver alguma delas, ou peça pra eu criar, alterar, concluir ou excluir tarefas por você."); } };
 
-function AIChatModal({ tasks, onCreateTask, onUpdateTask, onCompleteTask, onDeleteTask, onClose }) {
+function AIChatModal({ tasks, ctx, onQuickAdd, onCreateTask, onUpdateTask, onCompleteTask, onDeleteTask, onClose }) {
   const [messages, setMessages] = useState(() => {
     try {
       const raw = localStorage.getItem(AI_CHAT_HISTORY_KEY);
@@ -943,6 +986,20 @@ function AIChatModal({ tasks, onCreateTask, onUpdateTask, onCompleteTask, onDele
     if (!question || loading) return;
     setInput("");
     setMessages((prev) => [...prev, { id: uid(), role: "user", text: question }]);
+    // 1.º tenta responder localmente (dados da própria app); só vai à IA se não perceber
+    const local = answerLocal(question, { tasks, ...(ctx || {}), now: new Date() });
+    if (local) {
+      bumpLocal("assistente");
+      const note = local.action ? (local.action.type === "quick" ? onQuickAdd(local.action.parsed).msg : (onCompleteTask(local.action.id), "")) : "";
+      setMessages((prev) => [...prev, { id: uid(), role: "ai", text: local.text, local: true }, ...(note ? [{ id: uid(), role: "system", text: `✅ ${note}` }] : [])]);
+      return;
+    }
+    // 2.º: embeddings no telemóvel para «conclui …» com palavras diferentes das da tarefa
+    const cq = completionQuery(question);
+    if (cq) {
+      const hit = await bestSemantic(cq, tasks.filter((x) => x.status !== "concluido" && x.status !== "cancelado").map((x) => ({ id: x.id, text: x.title })));
+      if (hit) { bumpLocal("assistente"); onCompleteTask(hit.id); setMessages((prev) => [...prev, { id: uid(), role: "ai", text: t("Concluída: «{t}».", { t: hit.text }), local: true }]); return; }
+    }
     setLoading(true);
     try {
       const { reply, actions, parseFailed } = await askGemini(question, tasks);
@@ -1937,13 +1994,23 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
 
   const update = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
-  const structureWithAI = async () => {
+  const [semTpl, setSemTpl] = useState(null);
+  const fuzzyTpl = onStructure ? findTemplate(form.title) : null;
+  useEffect(() => { // embeddings no telemóvel: só se a correspondência leve não encontrou nada
+    setSemTpl(null);
+    if (!onStructure || fuzzyTpl || String(form.title || "").trim().length < 4) return undefined;
+    let alive = true;
+    const h = setTimeout(async () => { const r = await bestSemantic(form.title, templateCandidates()); if (alive && r) setSemTpl(r.tp); }, 700);
+    return () => { alive = false; clearTimeout(h); };
+  }, [form.title, fuzzyTpl, onStructure]);
+  const tpl = fuzzyTpl || semTpl;
+  const structureWithAI = async (forceAI = false) => {
     if (!form.title.trim() || aiBusy) return;
     setAiBusy(true); setAiMsg("");
     try {
       const baseSubs = form.subtasks;
       const mk = (list) => list.map((x, i) => ({ id: `ai${i}`, title: x, done: false }));
-      const r = await onStructure({ title: form.title.trim(), description: form.description, category: form.category }, (partial) => setForm((f) => ({ ...f, subtasks: [...baseSubs, ...mk(partial)] })));
+      const r = await onStructure({ title: form.title.trim(), description: form.description, category: form.category }, (partial) => setForm((f) => ({ ...f, subtasks: [...baseSubs, ...mk(partial)] })), { forceAI, template: forceAI ? null : tpl });
       setForm((f) => {
         const next = { ...f, quadrant: r.quadrant, subtasks: [...baseSubs, ...r.subtasks.map((x) => ({ id: uid(), title: x, done: false }))] };
         if (!f.description.trim() && r.description) next.description = r.description;
@@ -1951,7 +2018,7 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
         if (r.reminderHoursBefore > 0 && next.dueDate && !f.reminders.length) next.reminders = [{ id: uid(), value: r.reminderHoursBefore, unit: "hours" }];
         return next;
       });
-      setAiMsg(t("{n} subtarefas sugeridas — reveja e ajuste antes de guardar.", { n: r.subtasks.length }));
+      setAiMsg(r.source === "template" ? t("Modelo «{name}» aplicado ({n} subtarefas) — reveja e ajuste antes de guardar.", { name: r.templateName, n: r.subtasks.length }) : t("{n} subtarefas sugeridas — reveja e ajuste antes de guardar.", { n: r.subtasks.length }));
     } catch (e) { setAiMsg(e.message || t("Não foi possível estruturar com a IA.")); }
     setAiBusy(false);
   };
@@ -2000,11 +2067,14 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
             <label className="text-xs font-semibold uppercase tracking-wide" style={{ color: C.inkSoft }}>{t("Título")}</label>
             <input autoFocus value={form.title} onChange={(e) => update("title", e.target.value)} placeholder={t("Ex: Finalizar relatório mensal")}
               className="w-full mt-1.5 px-3 py-2.5 rounded-xl outline-none border text-[15px]" style={{ borderColor: C.border, color: C.ink }} />
-            {onStructure && aiReady() && (
+            {onStructure && (tpl || aiReady()) && (
               <div className="mt-2">
-                <button type="button" onClick={structureWithAI} disabled={!form.title.trim() || aiBusy} className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg disabled:opacity-40" style={{ background: C.primarySoft, color: C.primary }}>
-                  <Sparkles size={13} />{aiBusy ? t("A estruturar…") : t("Estruturar tarefa com IA")}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" onClick={() => structureWithAI(false)} disabled={!form.title.trim() || aiBusy} className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg disabled:opacity-40" style={{ background: C.primarySoft, color: C.primary }}>
+                    <Sparkles size={13} />{aiBusy ? t("A estruturar…") : tpl ? t("Aplicar modelo: {name}", { name: tpl.name }) : t("Estruturar tarefa com IA")}
+                  </button>
+                  {tpl && aiReady() && !aiBusy && <button type="button" onClick={() => structureWithAI(true)} className="text-xs font-semibold underline" style={{ color: C.inkSoft }}>{t("ou pedir à IA")}</button>}
+                </div>
                 {aiMsg && <div className="text-xs mt-1.5" style={{ color: C.inkSoft }}>{aiMsg}</div>}
               </div>
             )}
@@ -2509,6 +2579,7 @@ export default function App() {
   const [flash, setFlash] = useState("");
   const [lang, setLangState] = useState(() => detectLang());
   const [moduleId, setModuleId] = useState("hoje");
+  const [showBackup, setShowBackup] = useState(false);
   const [health, setHealth] = useState(loadHealth);
   const [goals, setGoals] = useState(() => {
     try { return normalizeGoals(JSON.parse(localStorage.getItem(GOALS_KEY) || "[]")); } catch (e) { return []; }
@@ -2542,6 +2613,7 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch (e) { /* ignore */ }
     document.documentElement.style.colorScheme = theme;
+    applyThemeVars(theme);
     document.documentElement.style.background = theme === "dark" ? DARK_PALETTE.bg : LIGHT_PALETTE.bg;
   }, [theme]);
 
@@ -2760,23 +2832,42 @@ export default function App() {
   const financeRef = useRef(finance);
   financeRef.current = finance;
   const bridgeApply = useCallback((link) => applyLink({ finance: financeRef.current, setFinance, setHealth, updateHydration, createTask: addTaskDirect, generateMealPlan }, link), [updateHydration, addTaskDirect]);
-  const planWithAI = useCallback(async (kind, context) => {
-    const weekly = kind === "weekly";
-    const extra = weekly
-      ? `Concluídas nos últimos 7 dias: ${tasksRef.current.filter((x) => x.status === "concluido" && x.completedAt && Date.now() - new Date(x.completedAt).getTime() < 7 * 86400000).length}; abertas em atraso: ${tasksRef.current.filter((x) => x.status !== "concluido" && x.status !== "cancelado" && x.dueAt && new Date(x.dueAt) < new Date()).length}.`
-      : "";
-    const prompt = `${context}\n${extra}\n\n${weekly
-      ? "Faz uma revisão curta da semana (o que correu bem, o que ficou por fazer, 3 prioridades para a próxima semana)."
-      : "Propõe um plano para hoje: ordem sugerida das tarefas em blocos de tempo realistas, encaixando os medicamentos, e 1 conselho. Máximo 8 linhas."}\nResponde em JSON: {"texto": "..."} em português de Portugal, texto simples com quebras de linha.`;
-    const out = await generateWithFallback(prompt, { maxTokens: 700, think: false, schema: { type: "OBJECT", properties: { texto: { type: "STRING" } }, required: ["texto"] } });
+  const planWithAI = useCallback(async (kind, localText) => {
+    const prompt = `${localText}\n\nEste ${kind === "weekly" ? "resumo da semana" : "plano do dia"} foi calculado automaticamente. Reescreve-o de forma mais humana, motivadora e curta (máx. 8 linhas), mantendo os horários e números. Responde em JSON: {"texto": "..."} em português de Portugal.`;
+    const out = await generateWithFallback(prompt, { fn: "plano", maxTokens: 600, think: false, schema: { type: "OBJECT", properties: { texto: { type: "STRING" } }, required: ["texto"] } });
     try { return JSON.parse(out).texto || out; } catch (e) { return out; }
   }, []);
   const scanReceipt = useCallback(async (image, categoryNames) => {
     const prompt = `Lê este recibo/fatura. Devolve JSON: {"amount": total pago como número (ponto decimal), "date": "AAAA-MM-DD" ou "", "merchant": nome do estabelecimento, "category": exatamente um destes nomes ou "": ${categoryNames.join(" | ")}}. Se não conseguires ler um campo, deixa-o vazio ou 0.`;
     const schema = { type: "OBJECT", properties: { amount: { type: "NUMBER" }, date: { type: "STRING" }, merchant: { type: "STRING" }, category: { type: "STRING" } }, required: ["amount", "date", "merchant", "category"] };
-    const raw = await generateWithFallback(prompt, { image, schema, maxTokens: 400, think: false });
+    const raw = await generateWithFallback(prompt, { image, schema, maxTokens: 400, think: false, fn: "recibo" });
     const r = JSON.parse(raw);
     return { amount: Number(r.amount) || 0, date: r.date || "", merchant: String(r.merchant || "").slice(0, 80), category: r.category || "" };
+  }, []);
+  const quickAdd = useCallback((r) => {
+    bumpLocal("captura");
+    if (r.type === "water") { addWater(r.ml); return { ok: true, msg: t("Registado: {n} ml", { n: r.ml }) }; }
+    if (r.type === "expense" || r.type === "income") {
+      const f = financeRef.current;
+      if (!f.accounts.length) return { ok: false, msg: t("Crie primeiro uma conta em Finanças.") };
+      const cat = suggestCategory(f, r.description, r.type);
+      setFinance((fin) => addTransaction(fin, { type: r.type, amountCents: r.cents, date: r.date, accountId: fin.accounts[0].id, description: r.description, categoryId: cat }));
+      return { ok: true, msg: t("Registado") };
+    }
+    const task = buildTaskFromAI({ title: r.title, category: r.category, quadrant: r.quadrant }, null);
+    task.dueAt = r.dueAt; task.recurrence = r.recurrence || null;
+    task.reminders = r.dueAt && r.hasTime ? [{ id: uid(), value: 30, unit: "minutes" }] : [];
+    addTaskDirect(normalizeTask(task));
+    return { ok: true, msg: t("Tarefa criada") };
+  }, []);
+  const acceptHabit = useCallback((sg) => {
+    if (sg.kind === "recurring_payment") {
+      const pl = sg.payload;
+      setFinance((fin) => addTransaction(fin, { type: "expense", amountCents: pl.cents, date: pl.date, accountId: pl.accountId || (fin.accounts[0] && fin.accounts[0].id), cardId: pl.cardId || undefined, categoryId: pl.categoryId, description: pl.description, status: "planned", recurrence: { freq: "monthly" } }));
+    } else if (sg.kind === "recurring_task") {
+      setTasks((ts) => ts.map((x) => (x.id === sg.payload.taskId ? normalizeTask({ ...x, recurrence: sg.payload.recurrence }) : x)));
+    }
+    bumpLocal("habito");
   }, []);
   const takeMed = useCallback((medId, time) => setHealth((h) => recordMed(h, medId, isoOf(new Date()), time, "taken")), []);
   const goalMetrics = useMemo(() => {
@@ -2963,7 +3054,6 @@ export default function App() {
     { id: "lista", get label() { return t("Lista"); }, icon: ListIcon },
     { id: "calendario", get label() { return t("Calendário"); }, icon: CalendarIcon },
     { id: "timeline", get label() { return t("Timeline"); }, icon: Milestone },
-    { id: "backup", get label() { return t("Backup"); }, icon: DatabaseBackup },
   ];
 
   return (
@@ -3001,6 +3091,9 @@ export default function App() {
               <Bot size={16} /> <span className="hidden sm:inline">{t("IA")}</span>
             </button>
             {moduleId === "tarefas" && <VoiceCaptureButton onResult={handleVoiceResult} />}
+            <button onClick={() => setShowBackup(true)} title={t("Backup e segurança")} aria-label={t("Backup e segurança")} className="inline-flex items-center px-2.5 py-2 rounded-xl" style={{ background: C.surfaceSunk, color: C.ink }}>
+              <DatabaseBackup size={16} />
+            </button>
             <button onClick={() => setShowNativeSettings(true)} title={t("Definições")} className="inline-flex items-center px-2.5 py-2 rounded-xl" style={{ background: C.surfaceSunk, color: C.ink }}>
               <Settings size={16} />
             </button>
@@ -3025,7 +3118,7 @@ export default function App() {
         onDismiss={dismissInstallBanner}
       />
 
-      <StatusBanners hasData={tasks.length > 0 || (health && Object.keys(health).length > 0) || (finance && (finance.transactions || []).length > 0)} onOpenBackup={() => { setModuleId("tarefas"); setView("backup"); }} />
+      <StatusBanners hasData={tasks.length > 0 || (health && Object.keys(health).length > 0) || (finance && (finance.transactions || []).length > 0)} onOpenBackup={() => setShowBackup(true)} />
 
       {isNative && <NativeSetupBanner status={nativeInfo} onOpen={() => setShowNativeSettings(true)} />}
 
@@ -3036,16 +3129,23 @@ export default function App() {
       />
 
       <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-28">
-        {moduleId === "hoje" && <TodayView tasks={tasks} health={health} finance={finance} goals={goals} onComplete={(id) => changeStatus(id, "concluido")} onTakeMed={takeMed} onOpenModule={setModuleId} aiAvailable={aiReady()} onPlan={planWithAI} />}
+        {moduleId === "hoje" && <TodayView onQuickAdd={quickAdd} onAcceptHabit={acceptHabit} tasks={tasks} health={health} finance={finance} goals={goals} onComplete={(id) => changeStatus(id, "concluido")} onTakeMed={takeMed} onOpenModule={setModuleId} aiAvailable={aiReady()} onPlan={planWithAI} />}
         {moduleId === "objetivos" && <GoalsView metrics={goalMetrics} goals={goals} setGoals={setGoals} tasks={tasks} onCreateTask={addTaskDirect} onStructure={structureGoal} aiAvailable={aiReady()} bridge={{ apply: bridgeApply, navigate: bridgeNavigate, currency: finance.currency }} />}
         {moduleId === "financas" && <FinanceView fin={finance} setFin={setFinance} onCreateTask={addTaskDirect} onReceipt={aiReady() ? scanReceipt : null} />}
-        {moduleId === "saude" && <HealthView health={health} onChange={updateHydration} onAdd={addWater} onRemove={removeWater} onTest={isNative ? nativeTestWater : null} wellness={{ health, setHealth, tasks, generateMealPlan, onCreateTask: addTaskDirect, onDeleteTasks: deleteTasksByIds, onSyncTasks: syncSourceTasks, onOpenAttachment: openAttachment, addExpense }} />}
+        {moduleId === "saude" && <HealthView health={health} onChange={updateHydration} onAdd={addWater} onRemove={removeWater} onTest={isNative ? nativeTestWater : null} wellness={{ health, setHealth, tasks, generateMealPlan, aiAvailable: aiReady(), onCreateTask: addTaskDirect, onDeleteTasks: deleteTasksByIds, onSyncTasks: syncSourceTasks, onOpenAttachment: openAttachment, addExpense }} />}
         {moduleId === "tarefas" && view === "dashboard" && <DashboardView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "kanban" && <KanbanView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "lista" && <ListView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "calendario" && <CalendarView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "timeline" && <TimelineView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
-        {moduleId === "tarefas" && view === "backup" && <BackupView tasks={tasks} health={health} finance={finance} goals={goals} onImport={importTasks} onImportHealth={importHealth} onImportFinance={importFinance} onImportGoals={importGoals} />}
+        {showBackup && (
+          <div className="fixed inset-0 z-[70] overflow-y-auto" style={{ background: C.bg }} role="dialog" aria-modal="true" aria-label={t("Backup e segurança")}>
+            <div className="max-w-xl mx-auto px-4 py-4 pb-24">
+              <div className="flex items-center justify-between mb-4"><h2 className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{t("Backup e segurança")}</h2><button onClick={() => setShowBackup(false)} aria-label={t("Fechar")} className="p-2 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}><X size={18} /></button></div>
+              <BackupView tasks={tasks} health={health} finance={finance} goals={goals} onImport={importTasks} onImportHealth={importHealth} onImportFinance={importFinance} onImportGoals={importGoals} />
+            </div>
+          </div>
+        )}
       </div>
 
       {modalTask !== undefined && (
@@ -3061,6 +3161,8 @@ export default function App() {
       {showAIChat && (
         <AIChatModal
           tasks={tasks}
+          ctx={{ health, finance, goals }}
+          onQuickAdd={quickAdd}
           onCreateTask={saveTask}
           onUpdateTask={saveTask}
           onCompleteTask={(id) => changeStatus(id, "concluido")}

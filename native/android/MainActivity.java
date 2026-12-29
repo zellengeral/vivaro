@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(VivaroNativePlugin.class);
+//__EXTRA_PLUGINS__
         super.onCreate(savedInstanceState);
     }
 }

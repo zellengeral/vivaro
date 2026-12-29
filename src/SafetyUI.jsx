@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Lock, ShieldCheck, AlertTriangle } from "lucide-react";
+import { Lock, ShieldCheck, AlertTriangle, Delete } from "lucide-react";
 import { t } from "./i18n.js";
-import { hasPin, setPin, verifyPin, clearPin, collectRaw, daysSinceBackup, aiEnabled, setAiEnabled, requestPersist, storageEstimate } from "./safety.js";
+import { hasPin, pinLength, setPin, verifyPin, clearPin, collectRaw, daysSinceBackup, aiEnabled, setAiEnabled, requestPersist, storageEstimate, usageStats, resetUsage } from "./safety.js";
+import { learnedCount, clearLearned } from "./templates.js";
+import { isNative } from "./native.js";
+import { lastMirror, mirrorNow } from "./durable.js";
+import { semanticReady, selfTest, resetSemantic } from "./semantic.js";
+import { embedStatus } from "./nativeExtras.js";
 import { askInput, notify, askConfirm } from "./dialogs.jsx";
 
 const V = (k) => `var(--v-${k})`;
@@ -46,24 +51,52 @@ export function LockGate({ children }) {
   return (<>{children}{locked && <LockScreen onUnlock={() => setLocked(false)} />}</>);
 }
 function LockScreen({ onUnlock }) {
-  const [pin, setP] = useState(""); const [err, setErr] = useState(""); const [fails, setFails] = useState(0); const [until, setUntil] = useState(0); const [, tick] = useState(0);
+  const len = pinLength() || 4;
+  const [pin, setP] = useState(""); const [err, setErr] = useState(false); const [fails, setFails] = useState(0); const [until, setUntil] = useState(0); const [, tick] = useState(0);
   useEffect(() => { const iv = setInterval(() => tick((x) => x + 1), 500); return () => clearInterval(iv); }, []);
   const wait = Math.max(0, Math.ceil((until - Date.now()) / 1000));
-  const submit = async () => {
-    if (wait > 0 || !pin) return;
-    if (await verifyPin(pin)) { onUnlock(); return; }
-    const f = fails + 1; setFails(f); setP(""); setErr(t("PIN incorreto."));
+  const check = async (value) => {
+    if (await verifyPin(value)) { onUnlock(); return; }
+    const f = fails + 1; setFails(f); setErr(true);
+    if (navigator.vibrate) try { navigator.vibrate(120); } catch (e) { /* ignore */ }
+    setTimeout(() => { setP(""); }, 350);
     if (f % 5 === 0) setUntil(Date.now() + 30000 * (f / 5));
   };
+  const press = (d) => {
+    if (wait > 0) return;
+    setErr(false);
+    const next = (pin + d).slice(0, 8); setP(next);
+    if (next.length === len) check(next);
+  };
+  const back = () => { setErr(false); setP((x) => x.slice(0, -1)); };
+  useEffect(() => {
+    const onKey = (e) => { if (/^\d$/.test(e.key)) press(e.key); else if (e.key === "Backspace") back(); };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  });
+  const key = "w-[72px] h-[72px] rounded-full text-2xl font-semibold flex items-center justify-center active:scale-95 transition-transform select-none";
   return (
-    <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center p-6" style={{ background: V("bg"), color: V("ink") }}>
-      <Lock size={36} color="var(--v-primary)" />
-      <h2 className="mt-3 text-xl font-bold">Vivaro</h2>
-      <p className="text-sm mt-1 mb-5" style={{ color: V("inkSoft") }}>{t("Introduza o PIN para continuar")}</p>
-      <input autoFocus type="password" inputMode="numeric" pattern="[0-9]*" maxLength={8} value={pin} onChange={(e) => { setP(e.target.value.replace(/\D/g, "")); setErr(""); }} onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
-        className="w-48 text-center text-2xl tracking-[0.5em] px-3 py-3 rounded-xl border outline-none" style={{ background: V("surface"), borderColor: V("border"), color: V("ink") }} aria-label="PIN" />
-      <button onClick={submit} disabled={wait > 0 || pin.length < 4} className="mt-4 px-8 py-2.5 rounded-xl font-semibold text-white disabled:opacity-40" style={{ background: V("primary") }}>{wait > 0 ? `${wait}s` : t("Desbloquear")}</button>
-      {err && <div className="mt-3 text-sm" style={{ color: V("danger") }}>{err}</div>}
+    <div className="fixed inset-0 z-[200] flex items-center justify-center p-6" style={{ background: "linear-gradient(160deg, var(--v-primaryDark, #0A5145) 0%, var(--v-bg, #F6F5F1) 70%)", color: V("ink") }} role="dialog" aria-modal="true" aria-label={t("Introduza o PIN para continuar")}>
+      <div className="w-full max-w-xs rounded-3xl p-6 flex flex-col items-center" style={{ background: V("surface"), border: `1px solid ${V("border")}`, boxShadow: "0 20px 50px rgba(0,0,0,0.35)" }}>
+        <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-3" style={{ background: V("primarySoft") }}><Lock size={26} color="var(--v-primary)" /></div>
+        <h2 className="text-xl font-bold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>Vivaro</h2>
+        <p className="text-sm mt-1 mb-5 text-center" style={{ color: err ? V("danger") : V("inkSoft") }} role={err ? "alert" : undefined}>
+          {wait > 0 ? `${t("PIN incorreto.")} ${wait}s` : err ? t("PIN incorreto.") : t("Introduza o PIN para continuar")}
+        </p>
+        <div className="flex gap-3 mb-6 h-4 items-center" aria-hidden="true" style={{ transform: err ? "translateX(0)" : "none", animation: err ? "vivaro-shake .35s" : "none" }}>
+          {Array.from({ length: len }).map((_, i) => (
+            <span key={i} className="w-3.5 h-3.5 rounded-full transition-all" style={{ background: i < pin.length ? (err ? "var(--v-danger)" : "var(--v-primary)") : "transparent", border: `2px solid ${err ? "var(--v-danger)" : i < pin.length ? "var(--v-primary)" : "var(--v-border)"}` }} />
+          ))}
+        </div>
+        <div className="grid grid-cols-3 gap-x-5 gap-y-3 justify-items-center">
+          {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((d) => (
+            <button key={d} onClick={() => press(d)} disabled={wait > 0} className={key} style={{ background: V("surfaceSunk"), color: V("ink") }} aria-label={d}>{d}</button>
+          ))}
+          <span />
+          <button onClick={() => press("0")} disabled={wait > 0} className={key} style={{ background: V("surfaceSunk"), color: V("ink") }} aria-label="0">0</button>
+          <button onClick={back} className={key} style={{ color: V("inkSoft") }} aria-label={t("Apagar")}><Delete size={24} /></button>
+        </div>
+      </div>
+      <style>{"@keyframes vivaro-shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-8px)}40%{transform:translateX(8px)}60%{transform:translateX(-5px)}80%{transform:translateX(5px)}}"}</style>
     </div>
   );
 }
@@ -78,9 +111,10 @@ export function StatusBanners({ hasData, onOpenBackup }) {
     requestPersist();
     return () => { window.removeEventListener("vivaro:storage-error", bad); window.removeEventListener("vivaro:storage-ok", ok); };
   }, []);
+  const [restoredAt, setRestoredAt] = useState(() => { try { return localStorage.getItem("vivaro:restoredAuto"); } catch (e) { return null; } });
   const days = daysSinceBackup();
   const needBackup = hasData && !dismissed && (days === null || days >= 7);
-  if (!storageErr && !needBackup) return null;
+  if (!storageErr && !needBackup && !restoredAt) return null;
   return (
     <div className="space-y-2 mb-3">
       {storageErr && (
@@ -88,6 +122,13 @@ export function StatusBanners({ hasData, onOpenBackup }) {
           <AlertTriangle size={18} className="flex-shrink-0 mt-0.5" />
           <div className="flex-1"><b>{t("Não foi possível gravar os dados.")}</b> {t("O armazenamento pode estar cheio (anexos grandes). Exporte já um backup e apague anexos pesados.")}</div>
           <button onClick={onOpenBackup} className="font-semibold underline flex-shrink-0">{t("Backup")}</button>
+        </div>
+      )}
+      {restoredAt && (
+        <div className="flex items-center gap-2 p-3 rounded-xl text-sm" style={{ background: V("primarySoft"), color: V("primaryDark") }}>
+          <ShieldCheck size={18} className="flex-shrink-0" />
+          <div className="flex-1">{t("Os dados foram recuperados da cópia automática de {d}.", { d: new Date(restoredAt).toLocaleString() })}</div>
+          <button onClick={() => { try { localStorage.removeItem("vivaro:restoredAuto"); } catch (e) { /* ignore */ } setRestoredAt(null); }} className="flex-shrink-0 px-1" aria-label={t("Fechar")}>✕</button>
         </div>
       )}
       {needBackup && (
@@ -140,7 +181,65 @@ export function SecuritySection() {
         </button>
       </div>
       <div className="text-xs pt-1" style={{ color: V("inkSoft") }}>{t("Sobre")}: Vivaro v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "dev"} · {t("Os dados ficam só neste dispositivo; a IA só envia o que escrever nas funções de IA.")}</div>
+      <UsageStats />
+      <DurableStatus />
+      <EmbedStatus />
       {est && est.quota > 0 && <div className="text-xs pt-1" style={{ color: V("inkSoft") }}>{t("Armazenamento usado")}: {(est.used / 1048576).toFixed(1)} MB</div>}
+    </div>
+  );
+}
+
+const FN_LABEL = { tarefa: "Estruturar tarefa", cardapio: "Cardápio", objetivo: "Objetivos", assistente: "Assistente", plano: "Plano do dia/semana", recibo: "Recibo", outros: "Outros" };
+const LOCAL_LABEL = { captura: "Captura rápida", cardapio: "Cardápio local", modelo: "Modelos de tarefa", assistente: "Assistente local", cache: "Respostas em cache", habito: "Hábitos aceites" };
+function UsageStats() {
+  const [, bump] = React.useState(0);
+  const u = usageStats(); const learned = learnedCount();
+  const sub = { color: V("inkSoft") };
+  return (
+    <div className="pt-2 space-y-1">
+      <div className="text-xs font-semibold" style={{ color: V("ink") }}>{t("Uso de IA")}</div>
+      <div className="text-xs" style={sub}>{t("Chamadas à IA: {ai} · Resolvidas localmente: {local} ({pct}%)", { ai: u.ai, local: u.local, pct: u.pctLocal == null ? 0 : u.pctLocal })}</div>
+      {Object.keys(u.byFn).length > 0 && <div className="text-xs" style={sub}>{t("Por função")}: {Object.entries(u.byFn).map(([k, v]) => `${t(FN_LABEL[k] || k)} ${v.total || 0}`).join(" · ")}</div>}
+      {Object.keys(u.byLocal).length > 0 && <div className="text-xs" style={sub}>{t("Sem IA")}: {Object.entries(u.byLocal).map(([k, v]) => `${t(LOCAL_LABEL[k] || k)} ${v}`).join(" · ")}</div>}
+      <div className="text-xs" style={sub}>{t("Modelos de tarefa aprendidos")}: {learned}</div>
+      <div className="flex gap-3 pt-0.5">
+        {learned > 0 && <button className="text-xs underline" style={sub} onClick={async () => { if (await askConfirm(t("Apagar os modelos aprendidos?"))) { clearLearned(); bump((x) => x + 1); } }}>{t("Limpar modelos aprendidos")}</button>}
+        <button className="text-xs underline" style={sub} onClick={() => { resetUsage(); bump((x) => x + 1); }}>{t("Repor contadores")}</button>
+      </div>
+    </div>
+  );
+}
+
+function DurableStatus() {
+  const [at, setAt] = React.useState(lastMirror()); const [busy, setBusy] = React.useState(false);
+  if (!isNative) return null;
+  const sub = { color: V("inkSoft") };
+  return (
+    <div className="pt-2 space-y-1">
+      <div className="text-xs font-semibold" style={{ color: V("ink") }}>{t("Cópia automática no telemóvel")}</div>
+      <div className="text-xs" style={sub}>{t("Além do armazenamento normal, o Vivaro guarda uma cópia dos seus dados na pasta privada da app (e as últimas 7 diárias) e recupera-os sozinho se o armazenamento do ecrã for apagado. Não substitui o backup para fora do telemóvel.")}</div>
+      <div className="text-xs" style={sub}>{at ? t("Última cópia: {d}", { d: new Date(at).toLocaleString() }) : t("Ainda sem cópia automática.")}</div>
+      <button className="text-xs underline" style={sub} disabled={busy} onClick={async () => { setBusy(true); await mirrorNow(true); setAt(lastMirror()); setBusy(false); }}>{t("Copiar agora")}</button>
+    </div>
+  );
+}
+
+function EmbedStatus() {
+  const [st, setSt] = React.useState(null); const [res, setRes] = React.useState(null); const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => { if (isNative) embedStatus().then(setSt); }, []);
+  if (!isNative || !st) return null;
+  const sub = { color: V("inkSoft") };
+  return (
+    <div className="pt-2 space-y-1">
+      <div className="text-xs font-semibold" style={{ color: V("ink") }}>{t("IA no telemóvel (embeddings)")}</div>
+      <div className="text-xs" style={sub}>{st.available ? t("Ativa: o Vivaro compara o significado das frases neste dispositivo, sem enviar nada.") : t("Indisponível nesta versão do APK — a usar a correspondência leve.")}</div>
+      {st.available && <button className="text-xs underline" style={sub} disabled={busy} onClick={async () => { setBusy(true); resetSemantic(); setRes(await selfTest()); setBusy(false); }}>{busy ? t("A testar…") : t("Testar qualidade em português")}</button>}
+      {res && (
+        <div className="text-xs space-y-0.5" style={sub}>
+          <div>{res.good ? "✅" : "⚠️"} {t("Pares relacionados: {a} · não relacionados: {b}", { a: res.rel.toFixed(2), b: res.unrel.toFixed(2) })}</div>
+          {!res.good && <div>{t("O modelo separa mal o português. Pode configurar outro modelo (variável EMBED_MODEL_URL no GitHub); entretanto a app usa a correspondência leve.")}</div>}
+        </div>
+      )}
     </div>
   );
 }

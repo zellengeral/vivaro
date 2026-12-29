@@ -151,3 +151,29 @@ Correções: botão Salvar do editor de tarefas (ficava por baixo do menu inferi
 - O workflow publica o APK numa **Release do GitHub** (descarregável direto no telemóvel). Requer *Settings → Actions → General → Workflow permissions → Read and write*.
 
 **Não incluído (precisa de si ou de plugins):** desbloqueio por impressão digital, Health Connect, widgets, sincronização Supabase real (esquema pronto), divisão do `App.jsx`, restrição da chave no Google Cloud.
+
+## v1.9.0 — Menos IA, mais comandos locais
+
+Objetivo: gastar menos com o Gemini e responder mais depressa. Estas funções agora funcionam **no telemóvel, sem IA e sem quota**:
+- **Cardápio local:** biblioteca de 51 refeições com ingredientes e quantidades; calorias e etiquetas (vegetariano, vegano, sem glúten/lactose/peixe/ovos) calculadas a partir dos ingredientes. Monta 7/14/30 dias à meta de calorias (±10%), sem repetir refeições seguidas. A IA só entra se escrever um pedido livre ("Personalizar com IA") ou o objetivo pedir algo que a biblioteca não entende.
+- **Categorias que aprendem:** ao guardar uma despesa, o Vivaro memoriza descrição → categoria (a última escolha vence). Já traz regras para comerciantes comuns (Continente, Galp, Netflix, EDP…). Aplica-se ao escrever a descrição e à importação CSV.
+- **Captura rápida** (ecrã Hoje): «pagar renda amanhã às 10h», «reunião com cliente sexta 14h30», «gastei 12,50 café», «recebi 1200 salário», «bebi 300 ml», «regar as plantas todos os dias às 8h». Também `/tarefa`, `/despesa`, `/receita`, `/agua`. Mostra o que percebeu e só grava ao confirmar.
+- **Plano do dia e revisão da semana locais:** agenda calculada (medicação e prazos com hora ficam onde estão, o resto em blocos por prioridade, a evitar o almoço e depois das 20h) e resumo semanal (tarefas, atrasos, medicação, água, despesas). «Melhorar com IA» é opcional.
+- **Cache de IA** (3 dias, 40 entradas): o mesmo pedido não gasta nova chamada. **Contador** de chamadas de IA por dia em Backup e segurança.
+- `npm test`: 44 testes (parser, planeamento de refeições, categorias, plano do dia, cache).
+
+Limites: a biblioteca de refeições e os nomes dos ingredientes estão só em português; o parser de captura rápida só entende português.
+
+## v1.10.0 — Menos IA, mais assistente local
+- **Contadores por função**: Backup e segurança → «Uso de IA» mostra chamadas à IA por função, quantas coisas foram resolvidas sem IA e a percentagem local.
+- **Assistente local**: o chat responde primeiro com os seus dados (tarefas de hoje/amanhã/semana, em atraso, urgentes, gastos por período e categoria, saldo, orçamentos, faturas, água, tomas, peso, objetivos), cria tarefas («cria tarefa …»), conclui («conclui …») e responde a perguntas frequentes da app. Só vai à IA se não perceber.
+- **Modelos de tarefa**: 13 modelos incluídos (viagem, IRS, consulta…) aplicados sem IA. Quando a IA estrutura uma tarefa nova, o Vivaro **guarda o resultado como modelo** e da próxima vez já não precisa da IA (máx. 60; pode limpar).
+- **Hábitos**: hora habitual aplicada na captura rápida (≥2 ocorrências), sugestão de pagamento mensal recorrente e de tarefa recorrente no ecrã Hoje.
+- `src/fuzzy.js`: correspondência leve por sinónimos/radicais (sem modelo). **Não são embeddings reais**.
+
+## v1.11.0 — Embeddings no telemóvel, Health Connect e armazenamento duradouro (só APK)
+- **Embeddings (MediaPipe Text Embedder)**: plugin `native/extras/EmbedderPlugin.java`. O workflow descarrega o modelo (por omissão o Universal Sentence Encoder) para `assets/embedder_model.tflite`. Usado nos modelos de tarefa («Aplicar modelo») e em «conclui …» no assistente quando a correspondência leve falha. Ver «Testar qualidade em português» em Backup e segurança. Outro modelo: variável de repositório `EMBED_MODEL_URL`.
+- **Health Connect** (só leitura): peso → Biometria, sono → Sono, passos → cartão. Plugin `native/extras/HealthConnectPlugin.kt`. Exige Android 8+ (minSdk 26).
+- **Armazenamento duradouro**: `src/durable.js` copia tudo (a cada 60 s se houver mudanças, ao esconder a app e ao fechar) para a pasta privada da app + 7 cópias diárias, e restaura sozinho no arranque se o localStorage do WebView estiver vazio. Não substitui o backup para fora do telemóvel.
+- **Plano B no GitHub Actions**: se a compilação com os extras falhar, o workflow gera o APK sem eles (como na v1.10), em vez de ficar sem versão.
+- **Não testado aqui** (sem Android SDK nem rede): compilação Kotlin/Gradle, MediaPipe, Health Connect e a qualidade do modelo em português.

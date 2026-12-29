@@ -1,4 +1,6 @@
 import { recordMed } from "./medLogic.js";
+import { HealthConnectCard } from "./HealthConnect.jsx";
+import { DIETS } from "./mealPlanner.js";
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { Plus, Trash2, ChevronLeft, Pill, Stethoscope, Activity, Moon, Smile, Wind, Dumbbell, Utensils, Paperclip, Check, X } from "lucide-react";
 import { t, locale } from "./i18n.js";
@@ -6,7 +8,7 @@ import { Sheet, Field, Btn, Card, Bar, inputCls, inputSt } from "./Finance.jsx";
 import * as F from "./financeLogic.js";
 
 const C = new Proxy({}, { get: (_, k) => `var(--v-${String(k)})` });
-export const HX_KEYS = ["meds", "medLog", "appts", "vitals", "sleep", "mood", "breath", "workouts", "meals", "fastLog"];
+export const HX_KEYS = ["meds", "medLog", "appts", "vitals", "sleep", "steps", "mood", "breath", "workouts", "meals", "fastLog"];
 export const uidW = F.uidF;
 const arr = (h, k) => (Array.isArray(h[k]) ? h[k] : []);
 const today = () => F.todayISO();
@@ -307,6 +309,7 @@ function Vitals({ hx, upd, onBack }) {
   const bmi = latest ? bmiOf([...list].reverse().find((v) => v.weight)?.weight, lastH) : null;
   return (
     <Page title={t("Biometria")} onBack={onBack} action={<AddBtn label={t("Registar")} onClick={() => setAdd(true)} />}>
+      <HealthConnectCard hx={hx} upd={upd} />
       <div className="flex gap-1 overflow-x-auto p-1 rounded-xl" style={{ background: C.surfaceSunk, scrollbarWidth: "none" }}>
         {VITAL_DEFS.map(([k, l]) => <button key={k} onClick={() => setMetric(k)} className="flex-shrink-0 px-3 py-2 rounded-lg text-xs font-semibold" style={{ background: metric === k ? C.surface : "transparent", color: metric === k ? C.primary : C.inkSoft }}>{t(l)}</button>)}
       </div>
@@ -354,6 +357,7 @@ function Sleep({ hx, upd, onBack, tasks }) {
   const mean = (a) => (a.length ? Math.round((a.reduce((s, x) => s + doneOn(x.date), 0) / a.length) * 10) / 10 : null);
   return (
     <Page title={t("Sono")} onBack={onBack} action={<AddBtn label={t("Registar")} onClick={() => setAdd(true)} />}>
+      <HealthConnectCard hx={hx} upd={upd} />
       <Card>
         <div className="text-xs font-semibold" style={{ color: C.inkSoft }}>{t("Média dos últimos registos")}</div>
         <div className="text-2xl font-bold" style={{ color: C.ink }}>{avg != null ? `${avg} h` : "—"}</div>
@@ -373,7 +377,7 @@ function Sleep({ hx, upd, onBack, tasks }) {
       {list.length === 0 && <Empty text={t("Registe a hora de deitar, de acordar e como dormiu.")} />}
       {[...list].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 10).map((s) => (
         <Card key={s.id} className="!p-3 flex items-center gap-3"><div className="text-2xl">{QUALITY[s.quality - 1]}</div>
-          <div className="flex-1"><div className="text-sm font-semibold" style={{ color: C.ink }}>{s.hours} h</div><div className="text-xs" style={{ color: C.inkSoft }}>{fmtDay(s.date)} · {s.bed} → {s.wake}</div></div>
+          <div className="flex-1"><div className="text-sm font-semibold" style={{ color: C.ink }}>{s.hours} h</div><div className="text-xs" style={{ color: C.inkSoft }}>{fmtDay(s.date)}{s.src === "hc" ? " · Health Connect" : ` · ${s.bed} → ${s.wake}`}</div></div>
           <Del onClick={() => upd((h) => ({ ...h, sleep: arr(h, "sleep").filter((x) => x.id !== s.id) }))} /></Card>
       ))}
       {add && <SleepModal onClose={() => setAdd(false)} onSave={(s) => { upd((h) => ({ ...h, sleep: [...arr(h, "sleep").filter((x) => x.date !== s.date), { id: uidW(), ...s }] })); setAdd(false); }} />}
@@ -532,7 +536,40 @@ function WorkoutModal({ onClose, onSave }) {
 
 /* ------------------------------ 8. Refeições e jejum ------------------------------ */
 const FAST_PROTOS = [12, 14, 16, 18, 20];
-function Meals({ hx, upd, onBack, generateMealPlan }) {
+function MealPlanCreator({ generateMealPlan, aiAvailable, onDone }) {
+  const [kcal, setKcal] = useState(2000), [days, setDays] = useState(7), [diets, setDiets] = useState([]), [note, setNote] = useState(""), [busy, setBusy] = useState(""), [err, setErr] = useState("");
+  const toggle = (d) => setDiets((x) => (x.includes(d) ? x.filter((y) => y !== d) : [...x, d]));
+  const go = async (mode) => {
+    setBusy(mode); setErr("");
+    try { onDone(await generateMealPlan({ kcalTarget: Math.max(1000, Math.min(4500, Number(kcal) || 2000)), days, note, diets, mode })); }
+    catch (e) { setErr((e && e.message) || t("Não foi possível criar o plano.")); }
+    setBusy("");
+  };
+  return (
+    <Card>
+      <div className="font-bold text-sm mb-2" style={{ color: C.ink }}>🍎 {t("Criar cardápio")}</div>
+      <div className="grid grid-cols-2 gap-2">
+        <Field label={t("Calorias por dia")}><input type="number" className={inputCls} style={inputSt} min={1000} max={4500} step={50} value={kcal} onChange={(e) => setKcal(e.target.value)} /></Field>
+        <Field label={t("Dias")}><select className={inputCls} style={inputSt} value={days} onChange={(e) => setDays(Number(e.target.value))}>{[7, 14, 30].map((n) => <option key={n} value={n}>{n}</option>)}</select></Field>
+      </div>
+      <div className="flex flex-wrap gap-1.5 my-2">
+        {DIETS.filter(([k]) => k).map(([k, label]) => (
+          <button key={k} onClick={() => toggle(k)} aria-pressed={diets.includes(k)} className="px-2.5 py-1 rounded-full text-xs font-semibold border" style={{ borderColor: diets.includes(k) ? C.primary : C.border, background: diets.includes(k) ? C.primarySoft : "transparent", color: diets.includes(k) ? C.primaryDark : C.inkSoft }}>{t(label)}</button>
+        ))}
+      </div>
+      <Btn className="w-full" disabled={!!busy} onClick={() => go("local")}>{busy === "local" ? t("A gerar…") : t("Gerar cardápio (instantâneo)")}</Btn>
+      {aiAvailable && (
+        <div className="mt-3 pt-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <input className={inputCls} style={inputSt} value={note} onChange={(e) => setNote(e.target.value)} placeholder={t("Pedido especial (ex.: cozinha asiática, sem forno)")} aria-label={t("Pedido especial")} />
+          <Btn kind="ghost" className="w-full mt-2" disabled={!!busy || !note.trim()} onClick={() => go("ai")}>{busy === "ai" ? t("A gerar…") : t("Personalizar com IA")}</Btn>
+        </div>
+      )}
+      {err && <div className="text-xs mt-2" style={{ color: C.danger }} role="alert">{err}</div>}
+    </Card>
+  );
+}
+
+function Meals({ hx, upd, onBack, generateMealPlan, aiAvailable }) {
   const meals = arr(hx, "meals"), fastLog = arr(hx, "fastLog"), fasting = hx.fasting;
   const [target, setTarget] = useState(16); const [adv, setAdv] = useState(false); const [kcal, setKcal] = useState(""); const [prot, setProt] = useState(""); const [carb, setCarb] = useState(""); const [fat, setFat] = useState("");
   const [, tick] = useState(0);
@@ -569,6 +606,7 @@ function Meals({ hx, upd, onBack, generateMealPlan }) {
   };
   return (
     <Page title={t("Refeições e jejum")} onBack={onBack}>
+      {!plan && generateMealPlan && <MealPlanCreator generateMealPlan={generateMealPlan} aiAvailable={aiAvailable} onDone={(np) => upd((h) => ({ ...h, mealPlan: np }))} />}
       {plan && (
         <Card>
           <div className="flex items-center justify-between mb-2"><div className="font-bold text-sm" style={{ color: C.ink }}>🍎 {planToday ? t("Cardápio de hoje") : t("Plano de cardápio")}</div><div className="text-xs" style={{ color: C.inkSoft }}>~{plan.kcalTarget} kcal</div></div>
@@ -597,7 +635,7 @@ function Meals({ hx, upd, onBack, generateMealPlan }) {
               ))}
             </div>
           )}
-          <div className="text-[11px] mt-2" style={{ color: C.inkSoft }}>{t("Sugestão gerada por IA; não substitui um nutricionista.")}</div>
+          <div className="text-[11px] mt-2" style={{ color: C.inkSoft }}>{plan.source === "local" ? t("Plano montado a partir da biblioteca de refeições do Vivaro; não substitui um nutricionista.") : t("Sugestão gerada por IA; não substitui um nutricionista.")}</div>
         </Card>
       )}
       <Card>
@@ -639,10 +677,10 @@ function Meals({ hx, upd, onBack, generateMealPlan }) {
 }
 
 /* ------------------------------ roteador ------------------------------ */
-export function WellnessSub({ id, health, setHealth, onBack, tasks, onCreateTask, onDeleteTasks, onSyncTasks, onOpenAttachment, addExpense, generateMealPlan }) {
+export function WellnessSub({ id, health, setHealth, onBack, tasks, onCreateTask, onDeleteTasks, onSyncTasks, onOpenAttachment, addExpense, generateMealPlan, aiAvailable }) {
   const hx = normalizeHx(health);
   const upd = (fn) => setHealth((h) => fn(normalizeHx(h)));
-  const p = { hx, upd, onBack, tasks, onCreateTask, onDeleteTasks, onSyncTasks, onOpenAttachment, addExpense, generateMealPlan };
+  const p = { hx, upd, onBack, tasks, onCreateTask, onDeleteTasks, onSyncTasks, onOpenAttachment, addExpense, generateMealPlan, aiAvailable };
   switch (id) {
     case "meds": return <Meds {...p} />;
     case "appts": return <Appts {...p} />;

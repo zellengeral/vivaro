@@ -82,11 +82,57 @@ async function hashPin(pin, salt) {
 }
 export async function setPin(pin) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
-  return safeSet(LOCK_KEY, JSON.stringify({ salt: b64(salt), hash: await hashPin(pin, salt) }));
+  return safeSet(LOCK_KEY, JSON.stringify({ salt: b64(salt), len: pin.length, hash: await hashPin(pin, salt) }));
 }
 export async function verifyPin(pin) {
   const ls = LS(); let rec = null; try { rec = JSON.parse(ls.getItem(LOCK_KEY) || "null"); } catch (e) { /* ignore */ }
   if (!rec) return true;
   return (await hashPin(pin, unb64(rec.salt))) === rec.hash;
 }
+export function pinLength() { const ls = LS(); try { return (JSON.parse(ls.getItem(LOCK_KEY) || "null") || {}).len || 0; } catch (e) { return 0; } }
 export function clearPin() { const ls = LS(); try { ls.removeItem(LOCK_KEY); } catch (e) { /* ignore */ } }
+
+/* ---------- cache de respostas de IA e contador de uso (poupa custo e quota) ---------- */
+const CACHE_KEY = "vivaro:aiCache", USAGE_KEY = "vivaro:aiUsage";
+const TTL = 3 * 86400000, MAX_ENTRIES = 40, MAX_CHARS = 150000;
+export function hashKey(str) {
+  let a = 2166136261, b = 5381;
+  for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); a = Math.imul(a ^ c, 16777619) >>> 0; b = (Math.imul(b, 33) + c) >>> 0; }
+  return `${a.toString(36)}${b.toString(36)}${str.length.toString(36)}`;
+}
+export function cacheGet(key, now = Date.now()) {
+  const ls = LS(); if (!ls) return null;
+  try { const hit = (JSON.parse(ls.getItem(CACHE_KEY) || "[]")).find((e) => e.k === key && now - e.t < TTL); return hit ? hit.v : null; } catch (e) { return null; }
+}
+export function cachePut(key, value, now = Date.now()) {
+  const ls = LS(); if (!ls || !value) return;
+  try {
+    let list = JSON.parse(ls.getItem(CACHE_KEY) || "[]").filter((e) => e.k !== key && now - e.t < TTL);
+    list.push({ k: key, t: now, v: value }); list = list.slice(-MAX_ENTRIES);
+    while (list.length > 1 && JSON.stringify(list).length > MAX_CHARS) list.shift();
+    ls.setItem(CACHE_KEY, JSON.stringify(list)); // falha silenciosa de propósito: é só cache
+  } catch (e) { /* ignore */ }
+}
+const today = () => new Date().toISOString().slice(0, 10);
+const readUsage = () => { const ls = LS(); try { return JSON.parse(ls.getItem(USAGE_KEY) || "{}") || {}; } catch (e) { return {}; } };
+const writeUsage = (u) => { const ls = LS(); try { ls.setItem(USAGE_KEY, JSON.stringify(u)); } catch (e) { /* ignore */ } };
+// Contadores locais (nunca saem do dispositivo): chamadas de IA por função e respostas resolvidas localmente.
+export function bumpAiUsage(fn = "outros", day = today()) {
+  if (!LS()) return;
+  const u = readUsage();
+  const n = u.day === day ? (u.n || 0) + 1 : 1;
+  const f = { ...(u.fn || {}) }; const cur = f[fn] || { n: 0, total: 0, day };
+  f[fn] = { day, n: cur.day === day ? cur.n + 1 : 1, total: cur.total + 1 };
+  writeUsage({ ...u, day, n, total: (u.total || 0) + 1, fn: f });
+}
+export function bumpLocal(feature = "outros") {
+  if (!LS()) return;
+  const u = readUsage(); const l = { ...(u.local || {}) }; l[feature] = (l[feature] || 0) + 1;
+  writeUsage({ ...u, local: l, localTotal: (u.localTotal || 0) + 1 });
+}
+export function aiUsageToday(day = today()) { const u = readUsage(); return u.day === day ? u.n || 0 : 0; }
+export function usageStats() {
+  const u = readUsage(); const ai = u.total || 0, local = u.localTotal || 0;
+  return { ai, local, pctLocal: ai + local ? Math.round((local / (ai + local)) * 100) : null, byFn: u.fn || {}, byLocal: u.local || {} };
+}
+export function resetUsage() { writeUsage({}); }

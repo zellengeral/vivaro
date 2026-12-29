@@ -315,6 +315,8 @@ function TxModal({ fin, setFin, onClose, onCreateTask, onReceipt }) {
   const [rec, setRec] = useState("");
   const [planned, setPlanned] = useState(false);
   const [mkTask, setMkTask] = useState(false);
+  const [catTouched, setCatTouched] = useState(false);
+  const [catAuto, setCatAuto] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanErr, setScanErr] = useState("");
   const cents = F.toCents(amount);
@@ -337,7 +339,7 @@ function TxModal({ fin, setFin, onClose, onCreateTask, onReceipt }) {
         recurrence: null, alarmMode: false, clockAlarm: false, completedAt: null, createdAt: new Date().toISOString() });
       spec.taskId = taskId;
     }
-    setFin((f) => F.materializeRecurrences(F.addTransaction(f, spec), F.addMonthsISO(F.todayISO(), 13)));
+    setFin((f) => F.materializeRecurrences(F.learnCategory(F.addTransaction(f, spec), spec.description, spec.categoryId), F.addMonthsISO(F.todayISO(), 13)));
     onClose();
   };
 
@@ -372,12 +374,15 @@ function TxModal({ fin, setFin, onClose, onCreateTask, onReceipt }) {
         </div>
       )}
       <Field label={t("Valor")}><input className={inputCls} style={inputSt} inputMode="decimal" placeholder="0,00" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
-      <Field label={t("Descrição")}><input className={inputCls} style={inputSt} value={desc} onChange={(e) => setDesc(e.target.value)} /></Field>
+      <Field label={t("Descrição")}><input className={inputCls} style={inputSt} value={desc} onChange={(e) => {
+        const v = e.target.value; setDesc(v);
+        if (!catTouched && type !== "transfer") { const sg = F.suggestCategory(fin, v, type === "income" ? "income" : "expense"); setCat(sg || ""); setCatAuto(!!sg); }
+      }} /></Field>
       <div className="grid grid-cols-2 gap-3">
         <Field label={t("Data")}><input type="date" className={inputCls} style={inputSt} value={date} onChange={(e) => setDate(e.target.value)} /></Field>
         {type !== "transfer" && (
-          <Field label={t("Categoria")}>
-            <select className={inputCls} style={inputSt} value={cat} onChange={(e) => setCat(e.target.value)}>
+          <Field label={catAuto ? `${t("Categoria")} · ${t("sugerida")}` : t("Categoria")}>
+            <select className={inputCls} style={inputSt} value={cat} onChange={(e) => { setCat(e.target.value); setCatTouched(true); setCatAuto(false); }}>
               <option value="">—</option>
               {parents.map((p) => (<React.Fragment key={p.id}><option value={p.id}>{p.name}</option>{cats.filter((c) => c.parentId === p.id).map((c) => <option key={c.id} value={c.id}>— {c.name}</option>)}</React.Fragment>))}
             </select>
@@ -551,7 +556,7 @@ function CsvModal({ fin, setFin, onClose }) {
   const total = parsed ? parsed.rows.reduce((s, x) => s + x.cents, 0) : 0;
   return (
     <Sheet title={t("Importar extrato (CSV)")} onClose={onClose} footer={<><Btn kind="ghost" onClick={onClose}>{t("Cancelar")}</Btn><Btn disabled={!parsed || !parsed.rows.length || !acc} onClick={() => {
-      const res = F.importCsvRows(fin, parsed.rows, acc); setFin(() => res.fin); setMsg(`${res.added} ${t("importadas")}, ${res.dup} ${t("duplicadas ignoradas")}.`); setParsed(null);
+      const res = F.importCsvRows(fin, parsed.rows, acc); setFin(() => res.fin); setMsg(`${res.added} ${t("importadas")} (${res.categorized} ${t("categorizadas automaticamente")}), ${res.dup} ${t("duplicadas ignoradas")}.`); setParsed(null);
     }}>{t("Importar")}</Btn></>}>
       <Field label={t("Conta")}><select className={inputCls} style={inputSt} value={acc} onChange={(e) => setAcc(e.target.value)}>{fin.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
       <input type="file" accept=".csv,text/csv,text/plain" onChange={onFile} className="text-sm" style={{ color: "var(--v-ink)" }} aria-label={t("Ficheiro CSV")} />
