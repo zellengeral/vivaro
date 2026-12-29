@@ -49,9 +49,13 @@ class HealthConnectPlugin : Plugin() {
     fun status(call: PluginCall) {
         val st = HealthConnectClient.getSdkStatus(context)
         val r = JSObject()
+        val sdk = android.os.Build.VERSION.SDK_INT
+        r.put("sdk", sdk)
+        r.put("rawStatus", st)
         r.put("available", st == HealthConnectClient.SDK_AVAILABLE)
-        r.put("needsInstall", st == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED)
-        r.put("unsupported", st == HealthConnectClient.SDK_UNAVAILABLE)
+        // Android 8–13: o Health Connect é uma app à parte; se "indisponível", normalmente é porque não está instalada.
+        r.put("needsInstall", st == HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED || (st == HealthConnectClient.SDK_UNAVAILABLE && sdk in 26..33))
+        r.put("unsupported", st == HealthConnectClient.SDK_UNAVAILABLE && (sdk < 26 || sdk >= 34))
         if (st != HealthConnectClient.SDK_AVAILABLE) { r.put("granted", false); call.resolve(r); return }
         scope.launch {
             try { r.put("granted", granted()) } catch (e: Throwable) { r.put("granted", false) }

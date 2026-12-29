@@ -29,8 +29,10 @@ export function HealthConnectCard({ hx, upd }) {
   return (
     <Card>
       <div className="text-sm font-bold" style={{ color: C.ink }}>Health Connect</div>
+      {st.pluginMissing && <div className="text-xs mt-1" style={{ color: C.inkSoft }}>{t("Este APK foi gerado sem o Health Connect (a compilação com extras falhou e o GitHub usou o plano B). Veja o aviso no log do passo «Compilar o APK» e envie-mo.")}</div>}
       {st.unsupported && <div className="text-xs mt-1" style={{ color: C.inkSoft }}>{t("Este telemóvel não suporta o Health Connect.")}</div>}
       {st.needsInstall && <div className="mt-2 flex items-center gap-2"><div className="text-xs flex-1" style={{ color: C.inkSoft }}>{t("Instale ou atualize a app Health Connect para importar peso, sono e passos.")}</div><Btn onClick={hcOpenInstall}>{t("Instalar")}</Btn></div>}
+      {(st.sdk != null) && !st.available && <div className="text-[10px] mt-1" style={{ color: C.inkSoft }}>Android {st.sdk} · código {st.rawStatus}</div>}
       {st.available && (
         <div className="mt-1.5 space-y-2">
           <div className="text-xs" style={{ color: C.inkSoft }}>{t("Importa peso, sono e passos (só leitura, últimos 30 dias). Ficam apenas neste dispositivo.")}</div>

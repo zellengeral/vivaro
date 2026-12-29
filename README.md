@@ -177,3 +177,6 @@ Limites: a biblioteca de refeições e os nomes dos ingredientes estão só em p
 - **Armazenamento duradouro**: `src/durable.js` copia tudo (a cada 60 s se houver mudanças, ao esconder a app e ao fechar) para a pasta privada da app + 7 cópias diárias, e restaura sozinho no arranque se o localStorage do WebView estiver vazio. Não substitui o backup para fora do telemóvel.
 - **Plano B no GitHub Actions**: se a compilação com os extras falhar, o workflow gera o APK sem eles (como na v1.10), em vez de ficar sem versão.
 - **Não testado aqui** (sem Android SDK nem rede): compilação Kotlin/Gradle, MediaPipe, Health Connect e a qualidade do modelo em português.
+
+## v1.12.0
+- Cabeçalho simplificado: o botão «Minha conta» (👤) reúne Aparência (tema), Definições, Backup e segurança e Sobre. Saem do cabeçalho o interruptor de tema, o backup e as definições.

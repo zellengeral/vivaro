@@ -9,7 +9,10 @@ const safe = async (fn, fallback) => { if (!isNative) return fallback; try { ret
 export const embedStatus = () => safe(() => Embed.status(), { available: false, error: "" });
 export const embedTexts = (texts) => safe(async () => (await Embed.embed({ texts })).vectors, null);
 
-export const hcStatus = () => safe(() => Health.status(), { available: false, needsInstall: false, unsupported: true, granted: false });
+export const hcStatus = async () => {
+  if (!isNative) return { available: false, unsupported: true, granted: false };
+  try { return await Health.status(); } catch (e) { return { available: false, pluginMissing: true, granted: false, error: String((e && e.message) || e) }; }
+};
 export const hcRequest = () => safe(() => Health.requestPermissions(), { granted: false });
 export const hcRead = (days = 30) => safe(() => Health.read({ days }), null);
 export const hcOpenInstall = () => safe(() => Health.openInstall(), null);

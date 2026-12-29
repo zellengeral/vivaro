@@ -1879,6 +1879,35 @@ function NativeSetupBanner({ status, onOpen }) {
 /* ------------------------------------------------------------------ */
 /*  Theme toggle switch                                                */
 /* ------------------------------------------------------------------ */
+function AccountView({ theme, onToggleTheme, onClose, onSettings, onBackup, onAbout }) {
+  const dark = theme === "dark";
+  const Row = ({ icon: Icon, title, sub, onClick, right }) => (
+    <div role="button" tabIndex={0} onClick={onClick} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }} className="w-full flex items-center gap-3 p-3.5 rounded-2xl text-left cursor-pointer" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
+      <span className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0" style={{ background: C.primarySoft, color: C.primary }}><Icon size={18} /></span>
+      <span className="flex-1 min-w-0"><span className="block text-sm font-semibold" style={{ color: C.ink }}>{title}</span>{sub && <span className="block text-xs" style={{ color: C.inkSoft }}>{sub}</span>}</span>
+      {right || <ChevronRight size={16} color="var(--v-inkSoft)" />}
+    </div>
+  );
+  return (
+    <div className="fixed inset-0 z-[65] overflow-y-auto" style={{ background: C.bg }} role="dialog" aria-modal="true" aria-label={t("Minha conta")}>
+      <div className="max-w-xl mx-auto px-4 py-4 pb-24 space-y-3">
+        <div className="flex items-center justify-between mb-1">
+          <h2 className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{t("Minha conta")}</h2>
+          <button onClick={onClose} aria-label={t("Fechar")} className="p-2 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}><X size={18} /></button>
+        </div>
+        <div className="flex items-center gap-3 p-4 rounded-2xl" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
+          <span className="w-12 h-12 rounded-full flex items-center justify-center" style={{ background: C.primarySoft, color: C.primary }}><User size={22} /></span>
+          <div className="min-w-0"><div className="font-semibold" style={{ color: C.ink }}>{t("Conta neste dispositivo")}</div><div className="text-xs" style={{ color: C.inkSoft }}>{t("Os seus dados ficam só neste dispositivo. Use o backup para os guardar noutro sítio.")} · v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "dev"}</div></div>
+        </div>
+        <Row icon={dark ? Moon : Sun} title={t("Aparência")} sub={dark ? t("Tema escuro") : t("Tema claro")} onClick={onToggleTheme} right={<span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}><ThemeToggle theme={theme} onToggle={onToggleTheme} /></span>} />
+        <Row icon={Settings} title={t("Definições")} sub={t("Idioma, notificações e alarmes")} onClick={onSettings} />
+        <Row icon={DatabaseBackup} title={t("Backup e segurança")} sub={t("Exportar, restaurar, PIN e IA")} onClick={onBackup} />
+        <Row icon={Sparkles} title={t("Sobre o Vivaro")} sub={t("Funcionalidades e versão")} onClick={onAbout} />
+      </div>
+    </div>
+  );
+}
+
 function ThemeToggle({ theme, onToggle }) {
   const dark = theme === "dark";
   return (
@@ -2580,6 +2609,10 @@ export default function App() {
   const [lang, setLangState] = useState(() => detectLang());
   const [moduleId, setModuleId] = useState("hoje");
   const [showBackup, setShowBackup] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
+  const fromAccount = useRef(false);
+  const openFromAccount = (fn) => { fromAccount.current = true; setShowAccount(false); fn(); };
+  const backFromSub = () => { if (fromAccount.current) { fromAccount.current = false; setShowAccount(true); } };
   const [health, setHealth] = useState(loadHealth);
   const [goals, setGoals] = useState(() => {
     try { return normalizeGoals(JSON.parse(localStorage.getItem(GOALS_KEY) || "[]")); } catch (e) { return []; }
@@ -3074,7 +3107,6 @@ export default function App() {
               className="w-9 h-9 rounded-xl object-contain cursor-pointer" style={{ background: C.surfaceSunk }}
             />
             <span className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{t("Vivaro")}</span>
-            <ThemeToggle theme={theme} onToggle={toggleTheme} />
           </div>
 
           <div className={`hidden md:flex items-center gap-1 rounded-xl p-1 overflow-x-auto${moduleId !== "tarefas" ? " !hidden" : ""}`} style={{ background: C.surfaceSunk }}>
@@ -3091,11 +3123,8 @@ export default function App() {
               <Bot size={16} /> <span className="hidden sm:inline">{t("IA")}</span>
             </button>
             {moduleId === "tarefas" && <VoiceCaptureButton onResult={handleVoiceResult} />}
-            <button onClick={() => setShowBackup(true)} title={t("Backup e segurança")} aria-label={t("Backup e segurança")} className="inline-flex items-center px-2.5 py-2 rounded-xl" style={{ background: C.surfaceSunk, color: C.ink }}>
-              <DatabaseBackup size={16} />
-            </button>
-            <button onClick={() => setShowNativeSettings(true)} title={t("Definições")} className="inline-flex items-center px-2.5 py-2 rounded-xl" style={{ background: C.surfaceSunk, color: C.ink }}>
-              <Settings size={16} />
+            <button onClick={() => setShowAccount(true)} title={t("Minha conta")} aria-label={t("Minha conta")} className="inline-flex items-center px-2.5 py-2 rounded-xl" style={{ background: C.surfaceSunk, color: C.ink }}>
+              <User size={16} />
             </button>
             {moduleId === "tarefas" && <button onClick={() => setModalTask(null)} className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-semibold text-sm text-white" style={{ background: C.accent }}>
               <Plus size={16} /> <span className="hidden sm:inline">{t("Nova tarefa")}</span>
@@ -3138,10 +3167,17 @@ export default function App() {
         {moduleId === "tarefas" && view === "lista" && <ListView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "calendario" && <CalendarView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "timeline" && <TimelineView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
+        {showAccount && (
+          <AccountView theme={theme} onToggleTheme={toggleTheme} lang={lang}
+            onClose={() => { fromAccount.current = false; setShowAccount(false); }}
+            onSettings={() => openFromAccount(() => setShowNativeSettings(true))}
+            onBackup={() => openFromAccount(() => setShowBackup(true))}
+            onAbout={() => openFromAccount(() => setShowAbout(true))} />
+        )}
         {showBackup && (
           <div className="fixed inset-0 z-[70] overflow-y-auto" style={{ background: C.bg }} role="dialog" aria-modal="true" aria-label={t("Backup e segurança")}>
             <div className="max-w-xl mx-auto px-4 py-4 pb-24">
-              <div className="flex items-center justify-between mb-4"><h2 className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{t("Backup e segurança")}</h2><button onClick={() => setShowBackup(false)} aria-label={t("Fechar")} className="p-2 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}><X size={18} /></button></div>
+              <div className="flex items-center justify-between mb-4"><h2 className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{t("Backup e segurança")}</h2><button onClick={() => { setShowBackup(false); backFromSub(); }} aria-label={t("Fechar")} className="p-2 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}><X size={18} /></button></div>
               <BackupView tasks={tasks} health={health} finance={finance} goals={goals} onImport={importTasks} onImportHealth={importHealth} onImportFinance={importFinance} onImportGoals={importGoals} />
             </div>
           </div>
@@ -3153,8 +3189,8 @@ export default function App() {
       )}
       {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
       {noteViewer && <NoteViewer note={noteViewer} onClose={() => setNoteViewer(null)} />}
-      {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
-      {showNativeSettings && <SettingsModal status={nativeInfo} onRefresh={refreshNative} onClose={() => setShowNativeSettings(false)} lang={lang} onLang={changeLang} />}
+      {showAbout && <AboutModal onClose={() => { setShowAbout(false); backFromSub(); }} />}
+      {showNativeSettings && <SettingsModal status={nativeInfo} onRefresh={refreshNative} onClose={() => { setShowNativeSettings(false); backFromSub(); }} lang={lang} onLang={changeLang} />}
       {flash && (
         <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[90] px-4 py-2 rounded-xl text-sm font-semibold shadow-lg" style={{ background: C.primary, color: "#fff" }}>{flash}</div>
       )}
