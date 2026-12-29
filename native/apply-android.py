@@ -83,6 +83,19 @@ if vg.exists():
         vg.write_text(t2)
         print("targetSdkVersion = 34")
 
+# 3b) Versão da app: versionCode tem de SUBIR a cada build, senão o Android recusa atualizar por cima.
+#     versionCode vem de VERSION_CODE (o workflow usa o número da execução); versionName vem do package.json.
+bg = APP / "build.gradle"
+vcode = os.environ.get("VERSION_CODE", "").strip()
+vname = json.loads((ROOT / "package.json").read_text()).get("version", "1.0")
+if bg.exists():
+    g = bg.read_text()
+    if vcode.isdigit():
+        g = re.sub(r"versionCode\s+\d+", f"versionCode {vcode}", g, count=1)
+    g = re.sub(r'versionName\s+"[^"]*"', f'versionName "{vname}"', g, count=1)
+    bg.write_text(g)
+    print(f"versionCode={vcode or '(omissão)'} versionName={vname}")
+
 # 4) Ícones, ícone de estado e ecrã de arranque
 res_src = NATIVE / "res"
 res_dst = APP / "src/main/res"

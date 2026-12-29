@@ -1,4 +1,4 @@
-const CACHE_NAME = "vivaro-cache-v1";
+const CACHE_NAME = "vivaro-cache-v2";
 const APP_SHELL = ["/vivaro/", "/vivaro/index.html", "/vivaro/manifest.json", "/vivaro/icon-192.png", "/vivaro/icon-512.png"];
 
 self.addEventListener("install", (event) => {

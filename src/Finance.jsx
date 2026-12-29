@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from "react";
-import { Plus, X, Trash2, Wallet, CreditCard, PiggyBank, ArrowLeftRight, TrendingUp, TrendingDown, ChevronLeft, ChevronRight, Target, Pencil, Landmark } from "lucide-react";
+import { Camera, Upload, Plus, X, Trash2, Wallet, CreditCard, PiggyBank, ArrowLeftRight, TrendingUp, TrendingDown, ChevronLeft, ChevronRight, Target, Pencil, Landmark } from "lucide-react";
 import { t, locale } from "./i18n.js";
+import { notify } from "./dialogs.jsx";
 import * as F from "./financeLogic.js";
 
 // Mesmas variáveis CSS de tema usadas em App.jsx
@@ -14,7 +15,7 @@ export function Sheet({ title, onClose, children, footer }) {
       <div className="w-full sm:max-w-md max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl" style={{ background: C.surface }}>
         <div className="flex items-center justify-between px-5 py-4 sticky top-0 z-10" style={{ background: C.surface, borderBottom: `1px solid ${C.border}` }}>
           <h2 className="font-bold text-lg" style={{ color: C.ink }}>{title}</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg" style={{ color: C.inkSoft }}><X size={20} /></button>
+          <button aria-label={t("Fechar")} onClick={onClose} className="p-1.5 rounded-lg" style={{ color: C.inkSoft }}><X size={20} /></button>
         </div>
         <div className="p-5 space-y-3">{children}</div>
         {footer && <div className="px-5 pb-5 pt-1 flex gap-2">{footer}</div>}
@@ -41,7 +42,23 @@ export const Bar = ({ pct, color }) => (
 const ACCOUNT_TYPES = [["corrente", "Conta corrente"], ["poupanca", "Poupança"], ["carteira", "Carteira"]];
 const accTypeLabel = (k) => t(ACCOUNT_TYPES.find((a) => a[0] === k)?.[1] || "Conta corrente");
 
-export default function FinanceView({ fin, setFin, onCreateTask }) {
+// Reduz a foto (máx. 1024 px, JPEG) antes de a enviar à IA: mais rápido e gasta menos quota.
+export function shrinkImage(file, max = 1024) {
+  return new Promise((resolve, reject) => {
+    const img = new Image(); const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement("canvas"); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve({ mime: "image/jpeg", data: c.toDataURL("image/jpeg", 0.8).split(",")[1] });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Imagem inválida")); };
+    img.src = url;
+  });
+}
+
+export default function FinanceView({ fin, setFin, onCreateTask, onReceipt }) {
   const [tab, setTab] = useState("resumo");
   const [month, setMonth] = useState(F.monthOf(F.todayISO()));
   const [modal, setModal] = useState(null); // {kind, data}
@@ -78,6 +95,9 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
   );
 
   /* ------------------------------ RESUMO ------------------------------ */
+  const breakdown = useMemo(() => F.categoryBreakdown(fin, month), [fin, month]);
+  const breakdownTotal = breakdown.reduce((x, b) => x + b.cents, 0);
+  const cmp = useMemo(() => F.monthCompare(fin, month), [fin, month]);
   const proj = useMemo(() => F.projection(fin, 6), [fin]);
   const maxAbs = Math.max(1, ...proj.map((p) => Math.abs(p.endBalance)));
   const Resumo = () => (
@@ -91,6 +111,20 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
         <Card><div className="flex items-center gap-1 text-xs font-semibold" style={{ color: C.inkSoft }}><TrendingDown size={14} color={C.accent} />{t("Despesas do mês")}</div><div className="text-lg font-bold mt-1" style={{ color: C.accent }}>{money(result.expenseDone)}</div>
           {result.expenseAll > result.expenseDone && <div className="text-xs" style={{ color: C.inkSoft }}>{t("previsto")}: {money(result.expenseAll)}</div>}</Card>
       </div>
+      {breakdown.length > 0 && (
+        <Card>
+          <div className="font-bold mb-3" style={{ color: C.ink }}>{t("Despesas por categoria")}</div>
+          <div className="space-y-2">
+            {breakdown.slice(0, 8).map((b) => (
+              <div key={b.id || "none"}>
+                <div className="flex justify-between text-xs mb-1" style={{ color: C.inkSoft }}><span>{b.name || t("Sem categoria")}</span><span style={{ color: C.ink }}>{money(b.cents)} · {Math.round((b.cents / Math.max(1, breakdownTotal)) * 100)}%</span></div>
+                <Bar pct={b.cents / Math.max(1, breakdown[0].cents)} color={C.accent} />
+              </div>
+            ))}
+          </div>
+          {cmp.prevExpense > 0 && <div className="text-xs mt-3" style={{ color: cmp.expense > cmp.prevExpense ? C.danger : C.primary }}>{cmp.expense > cmp.prevExpense ? "▲" : "▼"} {Math.abs(Math.round(((cmp.expense - cmp.prevExpense) / cmp.prevExpense) * 100))}% {t("face ao mês anterior")} ({money(cmp.prevExpense)})</div>}
+        </Card>
+      )}
       <Card>
         <div className="font-bold mb-3" style={{ color: C.ink }}>{t("Fluxo de caixa futuro")}</div>
         <div className="space-y-2">
@@ -123,6 +157,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
   const Transacoes = () => (
     <div>
       <MonthNav />
+      {fin.accounts.length > 0 && <div className="flex justify-end mb-2"><button onClick={() => setModal({ kind: "csv" })} className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border" style={{ borderColor: C.border, color: C.primary }}><Upload size={14} />{t("Importar extrato (CSV)")}</button></div>}
       {monthTx.length === 0 && <Card><div className="text-sm text-center" style={{ color: C.inkSoft }}>{t("Sem transações neste mês.")}</div></Card>}
       <div className="space-y-2">
         {monthTx.map((x) => {
@@ -141,7 +176,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
               {x.status === "planned" && x.type !== "card_payment" && (
                 <button title={t("Efetivar")} onClick={() => setFin((f) => ({ ...f, transactions: f.transactions.map((y) => (y.id === x.id ? { ...y, status: "done" } : y)) }))} className="text-xs font-semibold px-2 py-1 rounded-lg" style={{ background: C.primarySoft, color: C.primary }}>{t("Efetivar")}</button>
               )}
-              <button onClick={() => setModal({ kind: "delTx", data: x })} className="p-1" style={{ color: C.inkSoft }}><Trash2 size={16} /></button>
+              <button aria-label={t("Apagar")} onClick={() => setModal({ kind: "delTx", data: x })} className="p-1" style={{ color: C.inkSoft }}><Trash2 size={16} /></button>
             </Card>
           );
         })}
@@ -159,7 +194,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
           <div className="p-2 rounded-xl" style={{ background: C.primarySoft, color: C.primary }}>{a.type === "poupanca" ? <PiggyBank size={20} /> : a.type === "carteira" ? <Wallet size={20} /> : <Landmark size={20} />}</div>
           <div className="flex-1 min-w-0"><div className="font-semibold truncate" style={{ color: C.ink }}>{a.name}</div><div className="text-xs" style={{ color: C.inkSoft }}>{accTypeLabel(a.type)}</div></div>
           <div className="font-bold" style={{ color: (balances[a.id] || 0) < 0 ? C.danger : C.ink }}>{money(balances[a.id] || 0)}</div>
-          <button onClick={() => setModal({ kind: "account", data: a })} className="p-1" style={{ color: C.inkSoft }}><Pencil size={16} /></button>
+          <button aria-label={t("Editar")} onClick={() => setModal({ kind: "account", data: a })} className="p-1" style={{ color: C.inkSoft }}><Pencil size={16} /></button>
         </Card>
       ))}
       <div className="flex items-center justify-between pt-2"><h3 className="font-bold" style={{ color: C.ink }}>{t("Cartões de crédito")}</h3><Btn kind="ghost" onClick={() => setModal({ kind: "card", data: null })}><Plus size={14} className="inline mr-1" />{t("Cartão")}</Btn></div>
@@ -170,7 +205,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
             <div className="flex items-center gap-3">
               <div className="p-2 rounded-xl" style={{ background: C.accentSoft, color: C.accent }}><CreditCard size={20} /></div>
               <div className="flex-1 min-w-0"><div className="font-semibold truncate" style={{ color: C.ink }}>{c.name}</div><div className="text-xs" style={{ color: C.inkSoft }}>{t("Fecha dia")} {c.closingDay} · {t("vence dia")} {c.dueDay}</div></div>
-              <button onClick={() => setModal({ kind: "card", data: c })} className="p-1" style={{ color: C.inkSoft }}><Pencil size={16} /></button>
+              <button aria-label={t("Editar")} onClick={() => setModal({ kind: "card", data: c })} className="p-1" style={{ color: C.inkSoft }}><Pencil size={16} /></button>
             </div>
             <div className="mt-3"><Bar pct={c.limitCents ? used / c.limitCents : 0} color={used > c.limitCents ? C.danger : C.accent} />
               <div className="flex justify-between text-xs mt-1" style={{ color: C.inkSoft }}><span>{t("Usado")}: {money(used)}</span><span>{t("Disponível")}: {money(Math.max(0, c.limitCents - used))}</span></div></div>
@@ -198,7 +233,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
         <Card key={b.id}>
           <div className="flex items-center justify-between mb-2">
             <div className="font-semibold" style={{ color: C.ink }}>{catName(b.categoryId)}</div>
-            <button onClick={() => setFin((f) => ({ ...f, budgets: f.budgets.filter((x) => x.id !== b.id) }))} style={{ color: C.inkSoft }}><Trash2 size={15} /></button>
+            <button aria-label={t("Apagar")} onClick={() => setFin((f) => ({ ...f, budgets: f.budgets.filter((x) => x.id !== b.id) }))} style={{ color: C.inkSoft }}><Trash2 size={15} /></button>
           </div>
           <Bar pct={b.pct} color={b.pct >= 1 ? C.danger : b.pct >= 0.8 ? C.q3 : C.primary} />
           <div className="flex justify-between text-xs mt-1" style={{ color: b.pct >= 1 ? C.danger : C.inkSoft }}><span>{money(b.spentCents)} / {money(b.limitCents)}</span><span>{Math.round(b.pct * 100)}%</span></div>
@@ -217,7 +252,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
         return (
           <Card key={g.id}>
             <div className="flex items-center gap-2 mb-2"><Target size={18} color={C.primary} /><div className="flex-1 font-semibold truncate" style={{ color: C.ink }}>{g.name}</div>
-              <button onClick={() => setFin((f) => ({ ...f, goals: f.goals.filter((x) => x.id !== g.id), goalDeposits: f.goalDeposits.filter((d) => d.goalId !== g.id) }))} style={{ color: C.inkSoft }}><Trash2 size={15} /></button></div>
+              <button aria-label={t("Apagar")} onClick={() => setFin((f) => ({ ...f, goals: f.goals.filter((x) => x.id !== g.id), goalDeposits: f.goalDeposits.filter((d) => d.goalId !== g.id) }))} style={{ color: C.inkSoft }}><Trash2 size={15} /></button></div>
             <Bar pct={g.targetCents ? saved / g.targetCents : 0} color={C.primary} />
             <div className="flex justify-between text-xs mt-1" style={{ color: C.inkSoft }}><span>{money(saved)} / {money(g.targetCents)}</span><span>{g.deadline || ""}</span></div>
             <div className="mt-3"><Btn kind="ghost" onClick={() => setModal({ kind: "deposit", data: g })}>{t("Depositar / retirar")}</Btn></div>
@@ -245,7 +280,8 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
       {tab === "orcamento" && Orcamento()}
       {tab === "metas" && Metas()}
 
-      {modal?.kind === "tx" && <TxModal fin={fin} setFin={setFin} onClose={() => setModal(null)} onCreateTask={onCreateTask} />}
+      {modal?.kind === "tx" && <TxModal onReceipt={onReceipt} fin={fin} setFin={setFin} onClose={() => setModal(null)} onCreateTask={onCreateTask} />}
+      {modal?.kind === "csv" && <CsvModal fin={fin} setFin={setFin} onClose={() => setModal(null)} />}
       {modal?.kind === "account" && <AccountModal fin={fin} setFin={setFin} data={modal.data} onClose={() => setModal(null)} />}
       {modal?.kind === "card" && <CardModal fin={fin} setFin={setFin} data={modal.data} onClose={() => setModal(null)} />}
       {modal?.kind === "budget" && <BudgetModal fin={fin} setFin={setFin} onClose={() => setModal(null)} />}
@@ -267,7 +303,7 @@ export default function FinanceView({ fin, setFin, onCreateTask }) {
 const x_label = (x) => (x.installmentGroupId ? t("Apagar todas as parcelas") : t("Apagar esta e as seguintes"));
 
 /* ------------------------------ modais ------------------------------ */
-function TxModal({ fin, setFin, onClose, onCreateTask }) {
+function TxModal({ fin, setFin, onClose, onCreateTask, onReceipt }) {
   const [type, setType] = useState("expense");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(F.todayISO());
@@ -279,6 +315,8 @@ function TxModal({ fin, setFin, onClose, onCreateTask }) {
   const [rec, setRec] = useState("");
   const [planned, setPlanned] = useState(false);
   const [mkTask, setMkTask] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scanErr, setScanErr] = useState("");
   const cents = F.toCents(amount);
   const cats = fin.categories.filter((c) => c.kind === (type === "income" ? "income" : "expense"));
   const parents = cats.filter((c) => !c.parentId);
@@ -311,6 +349,28 @@ function TxModal({ fin, setFin, onClose, onCreateTask }) {
             className="py-2 rounded-lg text-sm font-semibold" style={{ background: type === id ? C.surface : "transparent", color: type === id ? C.primary : C.inkSoft }}>{t(l)}</button>
         ))}
       </div>
+      {onReceipt && type === "expense" && (
+        <div>
+          <label className="flex items-center justify-center gap-2 px-3 py-2 rounded-xl border text-sm font-semibold cursor-pointer" style={{ borderColor: C.border, color: C.primary }}>
+            <Camera size={16} />{scanning ? t("A ler o recibo…") : t("Ler recibo com IA (foto)")}
+            <input type="file" accept="image/*" capture="environment" className="hidden" disabled={scanning} onChange={async (e) => {
+              const f = e.target.files && e.target.files[0]; e.target.value = ""; if (!f) return;
+              setScanning(true); setScanErr("");
+              try {
+                const r = await onReceipt(await shrinkImage(f), fin.categories.filter((c) => c.kind === "expense").map((c) => c.name));
+                if (r.amount > 0) setAmount(String(r.amount).replace(".", ","));
+                if (/^\d{4}-\d{2}-\d{2}$/.test(r.date || "")) setDate(r.date);
+                if (r.merchant) setDesc(r.merchant);
+                const c = fin.categories.find((x) => x.kind === "expense" && r.category && x.name.toLowerCase() === String(r.category).toLowerCase());
+                if (c) setCat(c.id);
+              } catch (err) { setScanErr((err && err.message) || t("Não foi possível ler o recibo.")); }
+              finally { setScanning(false); }
+            }} />
+          </label>
+          {scanErr && <div className="text-xs mt-1" style={{ color: C.danger }} role="alert">{scanErr}</div>}
+          <div className="text-[11px] mt-1" style={{ color: C.inkSoft }}>{t("A imagem é enviada à Google (Gemini). Confirme sempre os valores antes de guardar.")}</div>
+        </div>
+      )}
       <Field label={t("Valor")}><input className={inputCls} style={inputSt} inputMode="decimal" placeholder="0,00" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
       <Field label={t("Descrição")}><input className={inputCls} style={inputSt} value={desc} onChange={(e) => setDesc(e.target.value)} /></Field>
       <div className="grid grid-cols-2 gap-3">
@@ -362,7 +422,7 @@ function AccountModal({ fin, setFin, data, onClose }) {
     onClose();
   };
   const del = () => {
-    if (fin.transactions.some((x) => x.accountId === data.id || x.toAccountId === data.id)) { alert(t("Esta conta tem transações e não pode ser apagada.")); return; }
+    if (fin.transactions.some((x) => x.accountId === data.id || x.toAccountId === data.id)) { notify(t("Esta conta tem transações e não pode ser apagada.")); return; }
     setFin((f) => ({ ...f, accounts: f.accounts.filter((a) => a.id !== data.id) })); onClose();
   };
   return (
@@ -387,7 +447,7 @@ function CardModal({ fin, setFin, data, onClose }) {
     onClose();
   };
   const del = () => {
-    if (fin.transactions.some((x) => x.cardId === data.id)) { alert(t("Este cartão tem transações e não pode ser apagado.")); return; }
+    if (fin.transactions.some((x) => x.cardId === data.id)) { notify(t("Este cartão tem transações e não pode ser apagado.")); return; }
     setFin((f) => ({ ...f, cards: f.cards.filter((x) => x.id !== data.id) })); onClose();
   };
   return (
@@ -474,6 +534,35 @@ function PayModal({ fin, setFin, inv, onClose }) {
       <Field label={t("Valor")}><input className={inputCls} style={inputSt} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
       <Field label={t("Pagar com a conta")}><select className={inputCls} style={inputSt} value={acc} onChange={(e) => setAcc(e.target.value)}>{fin.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
       <Field label={t("Data")}><input type="date" className={inputCls} style={inputSt} value={date} onChange={(e) => setDate(e.target.value)} /></Field>
+    </Sheet>
+  );
+}
+
+
+function CsvModal({ fin, setFin, onClose }) {
+  const [acc, setAcc] = useState(fin.accounts[0] ? fin.accounts[0].id : "");
+  const [parsed, setParsed] = useState(null); const [msg, setMsg] = useState("");
+  const onFile = (e) => {
+    const f = e.target.files && e.target.files[0]; e.target.value = ""; if (!f) return;
+    const r = new FileReader();
+    r.onload = () => { const p = F.parseCsv(String(r.result)); setParsed(p); setMsg(p.rows.length ? "" : t("Não encontrei movimentos neste ficheiro. Precisa de colunas de data e montante.")); };
+    r.readAsText(f);
+  };
+  const total = parsed ? parsed.rows.reduce((s, x) => s + x.cents, 0) : 0;
+  return (
+    <Sheet title={t("Importar extrato (CSV)")} onClose={onClose} footer={<><Btn kind="ghost" onClick={onClose}>{t("Cancelar")}</Btn><Btn disabled={!parsed || !parsed.rows.length || !acc} onClick={() => {
+      const res = F.importCsvRows(fin, parsed.rows, acc); setFin(() => res.fin); setMsg(`${res.added} ${t("importadas")}, ${res.dup} ${t("duplicadas ignoradas")}.`); setParsed(null);
+    }}>{t("Importar")}</Btn></>}>
+      <Field label={t("Conta")}><select className={inputCls} style={inputSt} value={acc} onChange={(e) => setAcc(e.target.value)}>{fin.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
+      <input type="file" accept=".csv,text/csv,text/plain" onChange={onFile} className="text-sm" style={{ color: "var(--v-ink)" }} aria-label={t("Ficheiro CSV")} />
+      <div className="text-xs" style={{ color: "var(--v-inkSoft)" }}>{t("Colunas reconhecidas: data, descrição e montante (ou débito/crédito). Valores negativos são despesas. Movimentos repetidos são ignorados.")}</div>
+      {parsed && parsed.rows.length > 0 && (
+        <div className="text-sm" style={{ color: "var(--v-ink)" }}>
+          <b>{parsed.rows.length}</b> {t("movimentos")} · {t("saldo líquido")}: {F.fmtMoney(total, fin.currency, locale())}{parsed.skipped ? ` · ${parsed.skipped} ${t("linhas ignoradas")}` : ""}
+          <ul className="mt-2 text-xs space-y-0.5" style={{ color: "var(--v-inkSoft)" }}>{parsed.rows.slice(0, 5).map((x, i) => <li key={i}>{x.date} · {x.description || "—"} · {F.fmtMoney(x.cents, fin.currency, locale())}</li>)}</ul>
+        </div>
+      )}
+      {msg && <div className="text-sm" style={{ color: "var(--v-primaryDark)" }} role="status">{msg}</div>}
     </Sheet>
   );
 }

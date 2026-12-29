@@ -125,3 +125,29 @@ Objetivos: layout móvel reorganizado (ações, chips e botões empilhados). "Es
 
 ## v1.7.2
 Correções: botão Salvar do editor de tarefas (ficava por baixo do menu inferior), campo de comentários responsivo, e sincronização idempotente das tarefas de medicamentos/consultas (guardar de novo não duplica lembretes; remove duplicados antigos).
+
+## v1.7.3 — Atualizações do APK por cima
+`versionCode` sobe a cada build (100 + nº da execução do workflow) e `versionName` vem do package.json. O workflow mostra no fim a versão e a impressão digital (SHA-256) da assinatura. Opcional: guardar a keystore no secret `DEBUG_KEYSTORE_BASE64`.
+
+## v1.8.0 — Segurança, ecrã «Hoje», qualidade
+
+**Segurança e dados**
+- Gravação com aviso: se o armazenamento falhar/encher aparece um banner vermelho (antes falhava em silêncio). Pede também armazenamento persistente ao navegador.
+- Lembrete de backup (nunca / ≥ 7 dias), **backup cifrado** (AES‑GCM + PBKDF2, palavra‑passe só sua) e importação de backups cifrados.
+- **Bloqueio por PIN** (4–8 dígitos, guardado só como hash PBKDF2): bloqueia ao abrir e após 1 min em segundo plano. *Não é biometria* (exigiria um plugin nativo).
+- Interruptor **IA ligada/desligada** (Backup → Segurança e privacidade) e aviso do que é enviado à Google.
+- **Proxy do Gemini opcional** (`AI_PROXY_URL`): a chave deixa de ir no APK. Exemplos em `docs/proxy/` e `SUPABASE-PLAN.md`.
+- `ErrorBoundary` (nunca mais ecrã branco, com «Exportar dados»), `schemaVersion` + snapshot antes de migrar (`vivaro:premigrate`).
+
+**Produto**
+- Novo módulo **Hoje** (ecrã inicial): tarefas do dia por prioridade, medicação por tomar, água, ações de objetivos, alertas de orçamento (≥ 80 %), faturas a vencer, **plano do dia** e **revisão da semana** por IA.
+- Concluir o lembrete de um medicamento **regista a toma e desconta o stock** (e desfaz se reabrir). Idempotente.
+- Objetivos com **medição automática**: peso (Biometria) ou meta de poupança (Finanças).
+- Finanças: despesas por categoria + comparação com o mês anterior, **importação de extrato CSV** (sem duplicados) e **leitura de recibo por foto** (Gemini) que preenche a transação.
+
+**Qualidade**
+- `npm test` (22 testes, `node:test`, sem dependências) corre no workflow antes do build; `npm run check:i18n` lista textos sem tradução.
+- `alert/confirm` substituídos por diálogos da app; `aria-label` nos botões só com ícone; EN/ES para os textos novos (outras línguas usam inglês).
+- O workflow publica o APK numa **Release do GitHub** (descarregável direto no telemóvel). Requer *Settings → Actions → General → Workflow permissions → Read and write*.
+
+**Não incluído (precisa de si ou de plugins):** desbloqueio por impressão digital, Health Connect, widgets, sincronização Supabase real (esquema pronto), divisão do `App.jsx`, restrição da chave no Google Cloud.

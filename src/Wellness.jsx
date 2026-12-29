@@ -1,3 +1,4 @@
+import { recordMed } from "./medLogic.js";
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { Plus, Trash2, ChevronLeft, Pill, Stethoscope, Activity, Moon, Smile, Wind, Dumbbell, Utensils, Paperclip, Check, X } from "lucide-react";
 import { t, locale } from "./i18n.js";
@@ -109,12 +110,7 @@ function Meds({ hx, upd, onBack, onSyncTasks, addExpense }) {
   const [restock, setRestock] = useState(null);
   const day = today();
   const doneSlot = (m, time) => log.find((l) => l.medId === m.id && l.slot === `${day}|${time}`);
-  const mark = (m, time, status) => upd((h) => {
-    const l = arr(h, "medLog").filter((x) => !(x.medId === m.id && x.slot === `${day}|${time}`));
-    let meds2 = arr(h, "meds");
-    if (status === "taken") meds2 = meds2.map((x) => (x.id === m.id ? { ...x, stock: Math.max(0, (x.stock || 0) - (x.unitsPerDose || 1)) } : x));
-    return { ...h, medLog: [...l, { id: uidW(), medId: m.id, at: nowISO(), slot: `${day}|${time}`, status }].slice(-1500), meds: meds2 };
-  });
+  const mark = (m, time, status) => upd((h) => recordMed(h, m.id, day, time, status));
   const daysLeft = (m) => { const perDay = (m.unitsPerDose || 1) * Math.max(1, (m.times || []).length); return Math.floor((m.stock || 0) / perDay); };
   return (
     <Page title={t("Medicamentos")} onBack={onBack} action={<AddBtn label={t("Novo")} onClick={() => setEdit({})} />}>
@@ -193,7 +189,7 @@ function MedModal({ med, onClose, onSave, onDelete }) {
         <div className="space-y-2">
           {f.times.map((tm, i) => (
             <div key={i} className="flex gap-2"><input type="time" className={inputCls} style={inputSt} value={tm} onChange={(e) => setTime(i, e.target.value)} />
-              {f.times.length > 1 && <button onClick={() => setF({ ...f, times: f.times.filter((_, j) => j !== i) })} style={{ color: C.inkSoft }}><X size={16} /></button>}</div>
+              {f.times.length > 1 && <button aria-label={t("Fechar")} onClick={() => setF({ ...f, times: f.times.filter((_, j) => j !== i) })} style={{ color: C.inkSoft }}><X size={16} /></button>}</div>
           ))}
           <button className="text-xs font-semibold" style={{ color: C.primary }} onClick={() => setF({ ...f, times: [...f.times, "20:00"] })}>+ {t("Horário")}</button>
         </div>
@@ -287,7 +283,7 @@ function ApptModal({ item, onClose, onSave, onDelete }) {
       <Field label={t("Validade / repetir a cada (meses, 0 = não)")}><input type="number" min={0} max={60} className={inputCls} style={inputSt} value={f.validityMonths} onChange={(e) => setF({ ...f, validityMonths: Number(e.target.value) || 0 })} /></Field>
       <Field label={t("Notas")}><textarea rows={2} className={inputCls} style={inputSt} value={f.notes} onChange={(e) => setF({ ...f, notes: e.target.value })} /></Field>
       <Field label={t("Relatórios e receitas")}>
-        <div className="flex gap-1.5 flex-wrap mb-2">{f.attachments.map((a) => <span key={a.id} className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}>{(a.name || "").slice(0, 16)}<button onClick={() => setF({ ...f, attachments: f.attachments.filter((x) => x.id !== a.id) })}><X size={11} /></button></span>)}</div>
+        <div className="flex gap-1.5 flex-wrap mb-2">{f.attachments.map((a) => <span key={a.id} className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg" style={{ background: C.surfaceSunk, color: C.ink }}>{(a.name || "").slice(0, 16)}<button aria-label={t("Fechar")} onClick={() => setF({ ...f, attachments: f.attachments.filter((x) => x.id !== a.id) })}><X size={11} /></button></span>)}</div>
         <input type="file" accept="image/*,application/pdf" capture={undefined} onChange={add} className="text-xs" />
       </Field>
       {f.status !== "realizada" && <label className="flex items-center gap-2 text-sm" style={{ color: C.ink }}><input type="checkbox" checked={remind} onChange={(e) => setRemind(e.target.checked)} />{t("Lembrar 1 dia e 2 horas antes (cria uma tarefa)")}</label>}

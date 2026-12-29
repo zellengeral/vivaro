@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Plus, X, Trash2, ChevronDown, ChevronRight, Target, Sparkles, CalendarPlus, Check, Pencil } from "lucide-react";
 import { t, locale } from "./i18n.js";
+import { askConfirm } from "./dialogs.jsx";
 import { Sheet, Field, Btn, Card, Bar, inputCls, inputSt } from "./Finance.jsx";
 import { MODULE_META, LINK_TYPES } from "./bridge.js";
 import { uidG, goalProgress, processProgress, actionDone, goalStats } from "./goalsLogic.js";
@@ -50,7 +51,7 @@ function LinkChip({ link, cur, mode, busy, onToggle, onApply, onGo, onRemove }) 
   );
 }
 
-export default function GoalsView({ goals, setGoals, tasks, onCreateTask, onStructure, aiAvailable, bridge, _test }) {
+export default function GoalsView({ goals, setGoals, tasks, onCreateTask, onStructure, aiAvailable, bridge, metrics, _test }) {
   const [openId, setOpenId] = useState(_test?.openId || null);
   const [creating, setCreating] = useState(!!_test?.creating);
   const [draft, setDraft] = useState(_test?.draft || null); // {goal, summary, isNew}
@@ -92,14 +93,14 @@ export default function GoalsView({ goals, setGoals, tasks, onCreateTask, onStru
 
   /* ---------------- detalhe: árvore em acordeão ---------------- */
   if (goal) {
-    const prog = goalProgress(goal, tasks), st = goalStats(goal, tasks, todayStr());
+    const prog = goalProgress(goal, tasks, metrics), st = goalStats(goal, tasks, todayStr());
     return (
       <div className="max-w-xl space-y-4">
         <div className="flex items-center gap-2">
           <button onClick={() => setOpenId(null)} className="p-1.5 rounded-lg text-sm font-semibold" style={{ color: C.primary }}>← {t("Objetivos")}</button>
           <div className="flex-1" />
           <button onClick={() => setDraft({ goal: JSON.parse(JSON.stringify(goal)), isNew: false })} className="p-2 rounded-lg" style={{ color: C.inkSoft }} aria-label={t("Editar")}><Pencil size={17} /></button>
-          <button onClick={() => { if (window.confirm(t("Apagar este objetivo?"))) { setGoals((gs) => gs.filter((x) => x.id !== goal.id)); setOpenId(null); } }} className="p-2 rounded-lg" style={{ color: C.inkSoft }} aria-label={t("Apagar")}><Trash2 size={17} /></button>
+          <button onClick={async () => { if (await askConfirm(t("Apagar este objetivo?"))) { setGoals((gs) => gs.filter((x) => x.id !== goal.id)); setOpenId(null); } }} className="p-2 rounded-lg" style={{ color: C.inkSoft }} aria-label={t("Apagar")}><Trash2 size={17} /></button>
         </div>
         <Card>
           <div className="flex items-start gap-3">
@@ -114,6 +115,7 @@ export default function GoalsView({ goals, setGoals, tasks, onCreateTask, onStru
           </div>
           {st.next && <div className="mt-3 p-2.5 rounded-xl text-xs" style={{ background: C.primarySoft, color: C.primaryDark }}>{t("Próxima ação")}: <b>{st.next.title}</b>{st.next.dueDate ? ` · ${fmt(st.next.dueDate)}` : ""}</div>}
         </Card>
+        {metrics && <MetricCard goal={goal} metrics={metrics} onChange={(metric) => setGoals((gs) => gs.map((x) => (x.id === goal.id ? { ...x, metric } : x)))} />}
         {goal.processes.length === 0 && <Card><div className="text-sm text-center" style={{ color: C.inkSoft }}>{t("Sem processos. Toque no lápis para editar a estrutura.")}</div></Card>}
         {goal.processes.map((p, i) => {
           const pp = processProgress(p, tasks), isOpen = open[p.id] ?? false;
@@ -175,7 +177,7 @@ export default function GoalsView({ goals, setGoals, tasks, onCreateTask, onStru
       </div>
       {goals.length === 0 && <Card><div className="text-sm text-center" style={{ color: C.inkSoft }}>{t("Defina o objetivo final e deixe a IA desenhar o caminho de trás para a frente: processos, ações e prazos.")}</div></Card>}
       {goals.map((g) => {
-        const prog = goalProgress(g, tasks), st = goalStats(g, tasks, todayStr());
+        const prog = goalProgress(g, tasks, metrics), st = goalStats(g, tasks, todayStr());
         return (
           <button key={g.id} onClick={() => setOpenId(g.id)} className="w-full text-left rounded-2xl p-4" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
             <div className="flex items-center gap-3">
@@ -253,7 +255,7 @@ function DraftSheet({ draft, setDraft, onSave, onStructure, aiAvailable, cur, ru
         <div className="flex items-center justify-between px-5 py-4" style={{ borderBottom: `1px solid ${C.border}` }}>
           <div className="min-w-0"><div className="text-[11px] font-bold uppercase" style={{ color: C.primary }}>{draft.isNew ? t("Pré-visualização · ainda não guardado") : t("Editar estrutura")}</div>
             <input className="w-full font-bold text-lg bg-transparent outline-none" style={{ color: C.ink }} value={g.title} onChange={(e) => setG((x) => ({ ...x, title: e.target.value }))} /></div>
-          <button onClick={() => setDraft(null)} className="p-1.5" style={{ color: C.inkSoft }}><X size={20} /></button>
+          <button aria-label={t("Fechar")} onClick={() => setDraft(null)} className="p-1.5" style={{ color: C.inkSoft }}><X size={20} /></button>
         </div>
         <div className="overflow-y-auto p-5 space-y-4 flex-1" style={busy ? { opacity: 0.5 } : null}>
           {draft.summary && <div className="text-xs p-3 rounded-xl" style={{ background: C.primarySoft, color: C.primaryDark }}>✨ {draft.summary}</div>}
@@ -298,5 +300,42 @@ function DraftSheet({ draft, setDraft, onSave, onStructure, aiAvailable, cur, ru
         </div>
       </div>
     </div>
+  );
+}
+
+
+/* Medição automática: o progresso passa a vir de dados reais (peso da Biometria ou poupança das Finanças). */
+function MetricCard({ goal, metrics, onChange }) {
+  const m = goal.metric || null;
+  const type = m ? m.type : "";
+  const sg = metrics.savingsGoals || [];
+  return (
+    <Card>
+      <div className="font-semibold text-sm mb-2" style={{ color: C.ink }}>{t("Medição automática")}</div>
+      <select aria-label={t("Medição automática")} className={inputCls} style={inputSt} value={type} onChange={(e) => {
+        const v = e.target.value;
+        if (!v) onChange(null);
+        else if (v === "weight") onChange({ type: "weight", start: metrics.latestWeight || "", target: "" });
+        else onChange({ type: "savings", goalId: (sg[0] && sg[0].id) || "" });
+      }}>
+        <option value="">{t("Só pelas ações (plano)")}</option>
+        <option value="weight">{t("Peso (Saúde → Biometria)")}</option>
+        <option value="savings" disabled={!sg.length}>{t("Meta de poupança (Finanças)")}</option>
+      </select>
+      {type === "weight" && (
+        <div className="grid grid-cols-2 gap-2 mt-2">
+          <Field label={t("Peso inicial (kg)")}><input type="number" inputMode="decimal" className={inputCls} style={inputSt} value={m.start} onChange={(e) => onChange({ ...m, start: e.target.value })} /></Field>
+          <Field label={t("Peso objetivo (kg)")}><input type="number" inputMode="decimal" className={inputCls} style={inputSt} value={m.target} onChange={(e) => onChange({ ...m, target: e.target.value })} /></Field>
+          <div className="col-span-2 text-xs" style={{ color: C.inkSoft }}>{metrics.latestWeight != null ? `${t("Último peso registado")}: ${metrics.latestWeight} kg` : t("Ainda não há pesos registados na Biometria.")}</div>
+        </div>
+      )}
+      {type === "savings" && (
+        <div className="mt-2">
+          <select aria-label={t("Meta de poupança (Finanças)")} className={inputCls} style={inputSt} value={m.goalId} onChange={(e) => onChange({ ...m, goalId: e.target.value })}>
+            {sg.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
+        </div>
+      )}
+    </Card>
   );
 }

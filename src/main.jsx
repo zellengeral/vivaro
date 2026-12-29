@@ -3,10 +3,15 @@ import ReactDOM from "react-dom/client";
 import App from "./App.jsx";
 import "./index.css";
 import { isNative } from "./native.js";
+import { ErrorBoundary, LockGate } from "./SafetyUI.jsx";
+import { DialogHost } from "./dialogs.jsx";
+import { runMigrations } from "./safety.js";
+
+runMigrations();
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary><LockGate><App /></LockGate><DialogHost /></ErrorBoundary>
   </React.StrictMode>
 );
 

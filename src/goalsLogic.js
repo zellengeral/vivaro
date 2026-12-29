@@ -26,8 +26,28 @@ export function processProgress(p, tasks = []) {
   return p.actions.filter((a) => actionDone(a, tasks)).length / n;
 }
 
+// Medição automática (opcional): g.metric = {type:"weight", start, target} | {type:"savings", goalId}
+// ctx = { latestWeight: number|null, savedCents(goalId), targetCents(goalId) }. Devolve 0..1 ou null (sem dados → usa o plano).
+export function metricProgress(g, ctx) {
+  const m = g && g.metric; if (!m || !ctx) return null;
+  const clamp = (x) => Math.max(0, Math.min(1, x));
+  if (m.type === "weight") {
+    const cur = ctx.latestWeight, a = Number(m.start), b = Number(m.target);
+    if (cur == null || !isFinite(a) || !isFinite(b) || a === b) return null;
+    return clamp((cur - a) / (b - a)); // funciona para perder (a>b) e ganhar (a<b)
+  }
+  if (m.type === "savings") {
+    const tgt = ctx.targetCents && ctx.targetCents(m.goalId);
+    if (!tgt) return null;
+    return clamp((ctx.savedCents(m.goalId) || 0) / tgt);
+  }
+  return null;
+}
+
 // Progresso do objetivo: média dos processos ponderada por `weight` (omissão 1).
-export function goalProgress(g, tasks = []) {
+export function goalProgress(g, tasks = [], ctx = null) {
+  const mp = metricProgress(g, ctx);
+  if (mp !== null) return mp;
   const ps = g.processes;
   if (!ps.length) return 0;
   const w = ps.reduce((s, p) => s + (p.weight > 0 ? p.weight : 1), 0);

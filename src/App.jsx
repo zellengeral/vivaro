@@ -15,11 +15,16 @@ import {
 } from "./native.js";
 import FinanceView from "./Finance.jsx";
 import GoalsView from "./Goals.jsx";
+import TodayView from "./Today.jsx";
 import { sanitizeLink, applyLink } from "./bridge.js";
 import { syncTasks } from "./taskSync.js";
+import { recordMed } from "./medLogic.js";
+import { safeSet, markBackup, aiEnabled, encryptJson, decryptJson, SCHEMA_VERSION } from "./safety.js";
+import { StatusBanners, SecuritySection } from "./SafetyUI.jsx";
+import { notify, askConfirm, askInput } from "./dialogs.jsx";
 import { GOALS_KEY, normalizeGoals, mergeGoals } from "./goalsLogic.js";
 import { WellnessSub, SUBMODULES, normalizeHx, mergeHx } from "./Wellness.jsx";
-import { FIN_KEY, normalizeFinance, mergeFinance, emptyFinance, addTransaction, todayISO, isoOf } from "./financeLogic.js";
+import { FIN_KEY, goalSaved, normalizeFinance, mergeFinance, emptyFinance, addTransaction, todayISO, isoOf } from "./financeLogic.js";
 import { LANGS, t, setLang, detectLang, locale, voiceLang, langInfo, hydrationTips } from "./i18n.js";
 
 setLang(detectLang());
@@ -105,6 +110,12 @@ const REMINDER_MS = { minutes: 60 * 1000, hours: 60 * 60 * 1000, days: 24 * 60 *
 // For safety, restrict this key by HTTP referrer to your Netlify domain in
 // Google Cloud Console → APIs & Services → Credentials.
 const GEMINI_API_KEY = import.meta.env.VITE_GEMINI_API_KEY || "";
+// Proxy opcional (Cloudflare Worker / PHP / Supabase Edge Function): a chave fica no servidor e nunca vai no APK/bundle.
+const AI_PROXY_URL = (import.meta.env.VITE_AI_PROXY_URL || "").replace(/\/+$/, "");
+const aiReady = () => aiEnabled() && !!(AI_PROXY_URL || GEMINI_API_KEY);
+const geminiUrl = (model, method) => AI_PROXY_URL
+  ? `${AI_PROXY_URL}/v1beta/models/${model}:${method}${method === "streamGenerateContent" ? "?alt=sse" : ""}`
+  : `https://generativelanguage.googleapis.com/v1beta/models/${model}:${method}?${method === "streamGenerateContent" ? "alt=sse&" : ""}key=${GEMINI_API_KEY}`;
 // Modelo do Gemini: ver GEMINI_MODEL_CANDIDATES mais abaixo (lista com fallback automático)
 
 const QUADRANTS = [
@@ -351,13 +362,13 @@ function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 async function callGeminiOnce(prompt, model, useThinking = true, opts = {}) {
   const thinking = useThinking ? thinkingFor(model, opts.think) : null;
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`,
+    geminiUrl(model, "generateContent"),
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...(opts.system ? { systemInstruction: { parts: [{ text: opts.system }] } } : {}),
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        contents: [{ role: "user", parts: [{ text: prompt }, ...(opts.image ? [{ inlineData: { mimeType: opts.image.mime, data: opts.image.data } }] : [])] }],
         generationConfig: { responseMimeType: "application/json", ...(opts.schema ? { responseSchema: opts.schema } : {}), temperature: 0.4, maxOutputTokens: opts.maxTokens || 1500, ...(thinking ? { thinkingConfig: thinking } : {}) },
       }),
     }
@@ -407,14 +418,14 @@ async function callWithRetry(prompt, model, opts = {}) {
 
 // Resposta em streaming (SSE): o texto vai chegando e onText recebe o acumulado — a interface mostra resultados enquanto a IA ainda escreve.
 async function streamGemini(prompt, opts, onText) {
-  if (!GEMINI_API_KEY) throw new Error("A chave da API do Gemini ainda não foi configurada nesta implantação.");
+  if (!aiReady()) throw new Error(aiEnabled() ? "A chave da API do Gemini ainda não foi configurada nesta implantação." : "A IA está desativada nas definições de segurança.");
   const model = workingGeminiModel || GEMINI_MODEL_CANDIDATES[0];
   const thinking = thinkingFor(model, opts.think);
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${GEMINI_API_KEY}`, {
+  const res = await fetch(geminiUrl(model, "streamGenerateContent"), {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       ...(opts.system ? { systemInstruction: { parts: [{ text: opts.system }] } } : {}),
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      contents: [{ role: "user", parts: [{ text: prompt }, ...(opts.image ? [{ inlineData: { mimeType: opts.image.mime, data: opts.image.data } }] : [])] }],
       generationConfig: { responseMimeType: "application/json", ...(opts.schema ? { responseSchema: opts.schema } : {}), temperature: 0.4, maxOutputTokens: opts.maxTokens || 1500, ...(thinking ? { thinkingConfig: thinking } : {}) },
     }),
   });
@@ -438,7 +449,7 @@ async function streamGemini(prompt, opts, onText) {
 
 // Percorre os modelos candidatos (o que já funcionou primeiro), com retry em erros transitórios.
 async function generateWithFallback(prompt, opts = {}) {
-  if (!GEMINI_API_KEY) throw new Error("A chave da API do Gemini ainda não foi configurada nesta implantação.");
+  if (!aiReady()) throw new Error(aiEnabled() ? "A chave da API do Gemini ainda não foi configurada nesta implantação." : "A IA está desativada nas definições de segurança.");
   const candidates = workingGeminiModel
     ? [workingGeminiModel, ...GEMINI_MODEL_CANDIDATES.filter((m) => m !== workingGeminiModel)]
     : GEMINI_MODEL_CANDIDATES;
@@ -584,7 +595,7 @@ LIGAÇÕES ENTRE MÓDULOS (campo opcional "link" numa ação; no máximo 1 por a
 // app executa (criar/editar/concluir/excluir tarefas), permitindo que a IA
 // funcione como um assistente pessoal que gerencia as tarefas, não só responde.
 async function askGemini(question, tasks) {
-  if (!GEMINI_API_KEY) {
+  if (!aiReady()) {
     throw new Error("A chave da API do Gemini ainda não foi configurada nesta implantação.");
   }
   const prompt = `IDIOMA DE RESPOSTA: responda SEMPRE em ${langInfo().ai} (o campo "reply"), mesmo que a pergunta venha em outro idioma. Os nomes das chaves do JSON e os valores técnicos (ids, status, datas ISO) permanecem exatamente como especificado abaixo.
@@ -778,7 +789,7 @@ function Lightbox({ src, onClose }) {
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.85)" }} onClick={onClose}>
       <img src={src} alt="" className="max-h-[90vh] max-w-[90vw] rounded-xl" onClick={(e) => e.stopPropagation()} />
-      <button onClick={onClose} className="absolute top-4 right-4 text-white"><X size={28} /></button>
+      <button aria-label={t("Fechar")} onClick={onClose} className="absolute top-4 right-4 text-white"><X size={28} /></button>
     </div>
   );
 }
@@ -790,7 +801,7 @@ function NoteViewer({ note, onClose }) {
       <div className="max-w-sm w-full rounded-2xl p-5" style={{ background: C.surface }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-2">
           <span className="font-bold inline-flex items-center gap-1.5" style={{ color: C.ink }}><StickyNote size={16} /> {t("Nota")}</span>
-          <button onClick={onClose}><X size={18} color={C.inkSoft} /></button>
+          <button aria-label={t("Fechar")} onClick={onClose}><X size={18} color={C.inkSoft} /></button>
         </div>
         <p className="text-sm whitespace-pre-wrap" style={{ color: C.ink }}>{note.text}</p>
       </div>
@@ -817,7 +828,7 @@ function AboutModal({ onClose }) {
       <div className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl" style={{ background: C.surface }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between px-5 py-4 sticky top-0" style={{ background: C.surface, borderBottom: `1px solid ${C.border}` }}>
           <span className="font-bold text-lg inline-flex items-center gap-1.5" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}><Sparkles size={17} color={C.accent} /> {t("Sobre o Vivaro")}</span>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
+          <button aria-label={t("Fechar")} onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
         </div>
 
         <div className="p-5 space-y-5">
@@ -956,8 +967,8 @@ function AIChatModal({ tasks, onCreateTask, onUpdateTask, onCompleteTask, onDele
           <span className="font-bold text-lg inline-flex items-center gap-1.5" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>
             <Bot size={18} color={C.primary} /> {t("Assistente")}</span>
           <div className="flex items-center gap-1">
-            <button onClick={clearChat} title={t("Limpar conversa")} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><Trash2 size={17} /></button>
-            <button onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
+            <button aria-label={t("Apagar")} onClick={clearChat} title={t("Limpar conversa")} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><Trash2 size={17} /></button>
+            <button aria-label={t("Fechar")} onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
           </div>
         </div>
 
@@ -1096,8 +1107,8 @@ function TaskCard({ task, onEdit, onDelete, onStatusChange, onExport, onOpenAtta
         </select>
         <div className="flex items-center gap-1">
           <button title={t("Exportar para Google Agenda")} onClick={() => onExport(task)} className="p-1.5 rounded-lg hover:opacity-70" style={{ color: C.primary }}><CalendarPlus size={15} /></button>
-          <button title={t("Editar")} onClick={() => onEdit(task)} className="p-1.5 rounded-lg hover:opacity-70" style={{ color: C.inkSoft }}><Pencil size={14} /></button>
-          <button title={t("Excluir")} onClick={() => onDelete(task.id)} className="p-1.5 rounded-lg hover:opacity-70" style={{ color: C.danger }}><Trash2 size={14} /></button>
+          <button aria-label={t("Editar")} title={t("Editar")} onClick={() => onEdit(task)} className="p-1.5 rounded-lg hover:opacity-70" style={{ color: C.inkSoft }}><Pencil size={14} /></button>
+          <button aria-label={t("Apagar")} title={t("Excluir")} onClick={() => onDelete(task.id)} className="p-1.5 rounded-lg hover:opacity-70" style={{ color: C.danger }}><Trash2 size={14} /></button>
         </div>
       </div>
     </div>
@@ -1122,7 +1133,7 @@ function TagInput({ values, onChange, placeholder }) {
           {values.map((v) => (
             <span key={v} className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium" style={{ background: C.surfaceSunk, color: C.ink }}>
               {v}
-              <button type="button" onClick={() => onChange(values.filter((x) => x !== v))}><X size={11} /></button>
+              <button aria-label={t("Fechar")} type="button" onClick={() => onChange(values.filter((x) => x !== v))}><X size={11} /></button>
             </span>
           ))}
         </div>
@@ -1172,7 +1183,7 @@ function SubtaskEditor({ subtasks, onChange }) {
               className="flex-1 px-2 py-1.5 rounded-lg border text-sm outline-none"
               style={{ borderColor: C.border, textDecoration: s.done ? "line-through" : "none", color: s.done ? C.inkSoft : C.ink }}
             />
-            <button type="button" onClick={() => remove(s.id)} style={{ color: C.danger }}><X size={14} /></button>
+            <button aria-label={t("Fechar")} type="button" onClick={() => remove(s.id)} style={{ color: C.danger }}><X size={14} /></button>
           </div>
         ))}
       </div>
@@ -1303,7 +1314,7 @@ function AttachmentEditor({ attachments, onChange, onOpen }) {
                 <button type="button" onClick={() => onOpen?.(a)} className="inline-flex items-center gap-1 font-medium" style={{ color: C.ink }}>
                   <Icon size={12} /> <span className="max-w-[110px] truncate">{a.name}</span>
                 </button>
-                <button type="button" onClick={() => remove(a.id)} style={{ color: C.danger }}><X size={12} /></button>
+                <button aria-label={t("Fechar")} type="button" onClick={() => remove(a.id)} style={{ color: C.danger }}><X size={12} /></button>
               </div>
             );
           })}
@@ -1366,7 +1377,7 @@ function InstallBanner({ variant, onInstall, onDismiss }) {
         {variant === "android" && (
           <button onClick={onInstall} className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white flex-shrink-0" style={{ background: C.primary }}>{t("Instalar")}</button>
         )}
-        <button onClick={onDismiss} className="flex-shrink-0" style={{ color: C.inkSoft }}><X size={16} /></button>
+        <button aria-label={t("Fechar")} onClick={onDismiss} className="flex-shrink-0" style={{ color: C.inkSoft }}><X size={16} /></button>
       </div>
     </div>
   );
@@ -1389,7 +1400,7 @@ function NotificationBanner({ permission, onEnable, onDismiss }) {
         {permission === "default" && (
           <button onClick={onEnable} className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white flex-shrink-0" style={{ background: C.accent }}>{t("Ativar")}</button>
         )}
-        <button onClick={onDismiss} className="flex-shrink-0" style={{ color: C.inkSoft }}><X size={16} /></button>
+        <button aria-label={t("Fechar")} onClick={onDismiss} className="flex-shrink-0" style={{ color: C.inkSoft }}><X size={16} /></button>
       </div>
     </div>
   );
@@ -1409,7 +1420,7 @@ function ReminderToasts({ toasts, onDismiss, onExport }) {
             </div>
             <button onClick={() => onExport(tk.task)} className="text-xs font-semibold mt-1.5" style={{ color: C.primary }}>{t("Ver na Google Agenda")}</button>
           </div>
-          <button onClick={() => onDismiss(tk.id)} style={{ color: C.inkSoft }}><X size={14} /></button>
+          <button aria-label={t("Fechar")} onClick={() => onDismiss(tk.id)} style={{ color: C.inkSoft }}><X size={14} /></button>
         </div>
       ))}
     </div>
@@ -1420,6 +1431,7 @@ function ReminderToasts({ toasts, onDismiss, onExport }) {
 /*  Módulos (menu fixo no rodapé) e módulo Saúde → Hidratação          */
 /* ------------------------------------------------------------------ */
 const MODULES = [
+  { id: "hoje", get label() { return t("Hoje"); }, icon: Sun },
   { id: "tarefas", get label() { return t("Tarefas"); }, icon: LayoutDashboard },
   { id: "objetivos", get label() { return t("Objetivos"); }, icon: Target },
   { id: "financas", get label() { return t("Finanças"); }, icon: Wallet },
@@ -1593,7 +1605,7 @@ function HydrationView({ hy, onChange, onAdd, onRemove, onTest, onBack }) {
               <Droplets size={14} color={C.primary} />
               <span className="font-semibold">{e.ml} ml</span>
               <span className="text-xs flex-1" style={{ color: C.inkSoft }}>{new Date(e.at).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" })}</span>
-              <button onClick={() => onRemove(e.id)} title={t("Remover")} className="p-1" style={{ color: C.danger }}><Trash2 size={14} /></button>
+              <button aria-label={t("Apagar")} onClick={() => onRemove(e.id)} title={t("Remover")} className="p-1" style={{ color: C.danger }}><Trash2 size={14} /></button>
             </div>
           ))}
         </div>
@@ -1726,7 +1738,7 @@ function SettingsModal({ status, onRefresh, onClose, lang, onLang }) {
       <div className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl" style={{ background: C.surface }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between px-5 py-4 sticky top-0" style={{ background: C.surface, borderBottom: `1px solid ${C.border}` }}>
           <span className="font-bold text-lg inline-flex items-center gap-1.5" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}><Settings size={17} color={C.accent} /> {t("Definições")}</span>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
+          <button aria-label={t("Fechar")} onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
         </div>
         <div className="p-5 space-y-3">
           <div>
@@ -1840,7 +1852,7 @@ async function listenNative(onText, setListening) {
     const text = await nativeListen(voiceLang());
     if (text) onText(text);
   } catch (e) {
-    alert((e && e.message) || "Não foi possível usar o microfone.");
+    notify((e && e.message) || "Não foi possível usar o microfone.");
   } finally {
     setListening(false);
   }
@@ -1851,7 +1863,7 @@ function VoiceCaptureButton({ onResult }) {
   const start = () => {
     if (isNative) { listenNative(onResult, setListening); return; }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { alert(t("Reconhecimento de voz não é suportado neste navegador. Tente pelo Google Chrome.")); return; }
+    if (!SR) { notify(t("Reconhecimento de voz não é suportado neste navegador. Tente pelo Google Chrome.")); return; }
     const rec = new SR();
     rec.lang = voiceLang();
     rec.interimResults = false;
@@ -1879,7 +1891,7 @@ function DictateFieldButton({ onText, title = "Ditar por voz" }) {
   const start = () => {
     if (isNative) { listenNative(onText, setListening); return; }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { alert(t("Reconhecimento de voz não é suportado neste navegador. Tente pelo Google Chrome.")); return; }
+    if (!SR) { notify(t("Reconhecimento de voz não é suportado neste navegador. Tente pelo Google Chrome.")); return; }
     const rec = new SR();
     rec.lang = voiceLang();
     rec.interimResults = false;
@@ -1980,7 +1992,7 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
       <div className="w-full sm:max-w-lg max-h-[92dvh] max-h-[92vh] flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface }}>
         <div className="flex items-center justify-between px-5 py-4 flex-shrink-0" style={{ background: C.surface, borderBottom: `1px solid ${C.border}` }}>
           <h2 className="font-bold text-lg" style={{ color: C.ink, fontFamily: "'Space Grotesk', sans-serif" }}>{initial ? t("Editar tarefa") : t("Nova tarefa")}</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
+          <button aria-label={t("Fechar")} onClick={onClose} className="p-1.5 rounded-lg hover:opacity-60" style={{ color: C.inkSoft }}><X size={20} /></button>
         </div>
 
         <div className="p-5 space-y-5 overflow-y-auto flex-1 min-h-0">
@@ -1988,7 +2000,7 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
             <label className="text-xs font-semibold uppercase tracking-wide" style={{ color: C.inkSoft }}>{t("Título")}</label>
             <input autoFocus value={form.title} onChange={(e) => update("title", e.target.value)} placeholder={t("Ex: Finalizar relatório mensal")}
               className="w-full mt-1.5 px-3 py-2.5 rounded-xl outline-none border text-[15px]" style={{ borderColor: C.border, color: C.ink }} />
-            {onStructure && GEMINI_API_KEY && (
+            {onStructure && aiReady() && (
               <div className="mt-2">
                 <button type="button" onClick={structureWithAI} disabled={!form.title.trim() || aiBusy} className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg disabled:opacity-40" style={{ background: C.primarySoft, color: C.primary }}>
                   <Sparkles size={13} />{aiBusy ? t("A estruturar…") : t("Estruturar tarefa com IA")}
@@ -2063,7 +2075,7 @@ function TaskModal({ initial, voicePrefill, onSave, onClose, onOpenAttachment, o
                   <select value={r.unit} onChange={(e) => updateReminder(r.id, { unit: e.target.value })} className="px-2 py-1.5 rounded-lg border text-sm outline-none flex-1" style={{ borderColor: C.border, color: C.ink }}>
                     {REMINDER_UNITS.map((u) => <option key={u.id} value={u.id}>{u.label} {t("antes")}</option>)}
                   </select>
-                  <button onClick={() => removeReminder(r.id)} className="p-1.5" style={{ color: C.danger }}><X size={15} /></button>
+                  <button aria-label={t("Fechar")} onClick={() => removeReminder(r.id)} className="p-1.5" style={{ color: C.danger }}><X size={15} /></button>
                 </div>
               ))}
             </div>
@@ -2270,8 +2282,8 @@ function ListView({ tasks, filters, setFilters, activeQuadrant, ...cardHandlers 
                   </div>
                 </div>
                 <Badge color={st.color} soft={C.surfaceSunk}>{st.label}</Badge>
-                <button onClick={() => cardHandlers.onEdit(tk)} className="p-1.5" style={{ color: C.inkSoft }}><Pencil size={14} /></button>
-                <button onClick={() => cardHandlers.onDelete(tk.id)} className="p-1.5" style={{ color: C.danger }}><Trash2 size={14} /></button>
+                <button aria-label={t("Editar")} onClick={() => cardHandlers.onEdit(tk)} className="p-1.5" style={{ color: C.inkSoft }}><Pencil size={14} /></button>
+                <button aria-label={t("Apagar")} onClick={() => cardHandlers.onDelete(tk.id)} className="p-1.5" style={{ color: C.danger }}><Trash2 size={14} /></button>
               </div>
             );
           })}
@@ -2392,38 +2404,56 @@ function BackupView({ tasks, health, finance, goals, onImport, onImportHealth, o
   const fileRef = useRef(null);
   const [msg, setMsg] = useState("");
 
-  const exportBackup = () => {
-    const json = JSON.stringify({ app: "Vivaro", version: 5, exportedAt: new Date().toISOString(), tasks, health, finance, goals }, null, 2);
+  const buildPayload = () => ({ app: "Vivaro", version: 5, schemaVersion: SCHEMA_VERSION, exportedAt: new Date().toISOString(), tasks, health, finance, goals });
+  const deliver = (json, name, okMsg) => {
     if (isNative) {
-      nativeShareFile(`vivaro-backup-${new Date().toISOString().slice(0, 10)}.json`, { text: json })
-        .then(() => setMsg(t("Backup pronto: escolha onde guardar (Drive, Ficheiros, e-mail…).")))
+      return nativeShareFile(name, { text: json })
+        .then(() => { markBackup(); setMsg(okMsg); })
         .catch(() => setMsg(t("Não foi possível exportar o backup.")));
-      return;
     }
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = `vivaro-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+    a.href = url; a.download = name; a.click();
     URL.revokeObjectURL(url);
-    setMsg(t("Backup exportado com sucesso."));
+    markBackup(); setMsg(okMsg);
+  };
+  const day = () => new Date().toISOString().slice(0, 10);
+  const exportBackup = () => deliver(JSON.stringify(buildPayload(), null, 2), `vivaro-backup-${day()}.json`, t("Backup exportado com sucesso."));
+  const exportEncrypted = async () => {
+    const a = await askInput(t("Escolha uma palavra-passe para cifrar o backup (não é recuperável se a esquecer):"), { password: true });
+    if (!a) return;
+    if (a.length < 8) { notify(t("Use pelo menos 8 caracteres.")); return; }
+    const b = await askInput(t("Repita a palavra-passe:"), { password: true });
+    if (a !== b) { notify(t("As palavras-passe não coincidem.")); return; }
+    try { const pack = await encryptJson(buildPayload(), a); deliver(JSON.stringify(pack), `vivaro-backup-${day()}.vivaro-enc.json`, t("Backup cifrado exportado com sucesso.")); }
+    catch (e) { setMsg(t("Não foi possível exportar o backup.")); }
   };
 
+  const applyData = (data) => {
+    const imported = Array.isArray(data) ? data : data.tasks;
+    if (!Array.isArray(imported)) throw new Error("formato inválido");
+    onImport(imported);
+    if (!Array.isArray(data) && data.health && onImportHealth) onImportHealth(data.health);
+    if (!Array.isArray(data) && data.finance && onImportFinance) onImportFinance(data.finance);
+    if (!Array.isArray(data) && data.goals && onImportGoals) onImportGoals(data.goals);
+    setMsg(t("{n} tarefas importadas com sucesso.", { n: imported.length }));
+  };
   const handleImportFile = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
-        const data = JSON.parse(reader.result);
-        const imported = Array.isArray(data) ? data : data.tasks;
-        if (!Array.isArray(imported)) throw new Error("formato inválido");
-        onImport(imported);
-        if (!Array.isArray(data) && data.health && onImportHealth) onImportHealth(data.health);
-        if (!Array.isArray(data) && data.finance && onImportFinance) onImportFinance(data.finance);
-        if (!Array.isArray(data) && data.goals && onImportGoals) onImportGoals(data.goals);
-        setMsg(t("{n} tarefas importadas com sucesso.", { n: imported.length }));
+        let data = JSON.parse(reader.result);
+        if (data && data.encrypted) {
+          const pass = await askInput(t("Palavra-passe do backup:"), { password: true });
+          if (!pass) return;
+          data = await decryptJson(data, pass);
+        }
+        applyData(data);
       } catch (err) {
-        setMsg(t("Não foi possível ler o arquivo de backup. Verifique o formato."));
+        setMsg(err && /Palavra-passe/.test(err.message) ? t("Palavra-passe errada ou ficheiro danificado.") : t("Não foi possível ler o arquivo de backup. Verifique o formato."));
       }
     };
     reader.readAsText(file);
@@ -2435,7 +2465,10 @@ function BackupView({ tasks, health, finance, goals, onImport, onImportHealth, o
       <div className="rounded-2xl p-5" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
         <div className="flex items-center gap-2 mb-1"><Download size={18} color={C.primary} /><h3 className="font-bold" style={{ color: C.ink }}>{t("Exportar backup")}</h3></div>
         <p className="text-sm mb-3" style={{ color: C.inkSoft }}>{t("Gere um arquivo .json com todas as suas tarefas, prazos, lembretes, subtarefas, comentários e anexos. Guarde-o em local seguro.")}</p>
-        <button onClick={exportBackup} className="px-4 py-2.5 rounded-xl font-semibold text-sm text-white" style={{ background: C.primary }}>{t("Exportar tarefas (")}{tasks.length})</button>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={exportBackup} className="px-4 py-2.5 rounded-xl font-semibold text-sm text-white" style={{ background: C.primary }}>{t("Exportar tarefas (")}{tasks.length})</button>
+          <button onClick={exportEncrypted} className="px-4 py-2.5 rounded-xl font-semibold text-sm border" style={{ borderColor: C.primary, color: C.primary }}>{t("Exportar cifrado")}</button>
+        </div>
       </div>
       <div className="rounded-2xl p-5" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
         <div className="flex items-center gap-2 mb-1"><Upload size={18} color={C.accent} /><h3 className="font-bold" style={{ color: C.ink }}>{t("Restaurar backup")}</h3></div>
@@ -2443,7 +2476,8 @@ function BackupView({ tasks, health, finance, goals, onImport, onImportHealth, o
         <button onClick={() => fileRef.current?.click()} className="px-4 py-2.5 rounded-xl font-semibold text-sm border" style={{ borderColor: C.border, color: C.ink }}>{t("Selecionar arquivo de backup")}</button>
         <input ref={fileRef} type="file" accept="application/json" className="hidden" onChange={handleImportFile} />
       </div>
-      {msg && <div className="text-sm font-medium px-4 py-3 rounded-xl" style={{ background: C.primarySoft, color: C.primaryDark }}>{msg}</div>}
+      <SecuritySection />
+      {msg && <div className="text-sm font-medium px-4 py-3 rounded-xl" style={{ background: C.primarySoft, color: C.primaryDark }} role="status">{msg}</div>}
     </div>
   );
 }
@@ -2474,7 +2508,7 @@ export default function App() {
   const [nativeInfo, setNativeInfo] = useState({ notifications: true, exactAlarms: true, batteryExempt: true, keepAlive: false, sdk: 0 });
   const [flash, setFlash] = useState("");
   const [lang, setLangState] = useState(() => detectLang());
-  const [moduleId, setModuleId] = useState("tarefas");
+  const [moduleId, setModuleId] = useState("hoje");
   const [health, setHealth] = useState(loadHealth);
   const [goals, setGoals] = useState(() => {
     try { return normalizeGoals(JSON.parse(localStorage.getItem(GOALS_KEY) || "[]")); } catch (e) { return []; }
@@ -2502,7 +2536,7 @@ export default function App() {
 
   useEffect(() => {
     if (!loaded) return;
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)); } catch (e) { /* storage full/unavailable */ }
+    safeSet(STORAGE_KEY, JSON.stringify(tasks));
   }, [tasks, loaded]);
 
   useEffect(() => {
@@ -2637,7 +2671,15 @@ export default function App() {
 
   const deleteTask = useCallback((id) => setTasks((prev) => prev.filter((t) => t.id !== id)), []);
 
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const changeStatus = useCallback((id, status) => {
+    // Concluir o lembrete de um medicamento regista a toma e desconta o stock
+    const cur = tasksRef.current.find((x) => x.id === id);
+    if (cur && cur.source && cur.source.type === "med" && cur.source.key && cur.dueAt && cur.status !== status && (status === "concluido" || cur.status === "concluido")) {
+      const day = isoOf(new Date(cur.dueAt));
+      setHealth((h) => recordMed(h, cur.source.id, day, cur.source.key, status === "concluido" ? "taken" : "none"));
+    }
     setTasks((prev) => {
       let spawn = null;
       const list = prev.map((t) => {
@@ -2682,18 +2724,18 @@ export default function App() {
 
   /* ---------------- Saúde / Hidratação ---------------- */
   useEffect(() => {
-    try { localStorage.setItem(HEALTH_KEY, JSON.stringify(health)); } catch (e) { /* ignore */ }
+    safeSet(HEALTH_KEY, JSON.stringify(health));
   }, [health]);
 
   /* ---------------- Objetivos ---------------- */
   useEffect(() => {
-    try { localStorage.setItem(GOALS_KEY, JSON.stringify(goals)); } catch (e) { /* ignore */ }
+    safeSet(GOALS_KEY, JSON.stringify(goals));
   }, [goals]);
   const importGoals = useCallback((incoming) => setGoals((g) => mergeGoals(g, incoming)), []);
 
   /* ---------------- Finanças ---------------- */
   useEffect(() => {
-    try { localStorage.setItem(FIN_KEY, JSON.stringify(finance)); } catch (e) { /* ignore */ }
+    safeSet(FIN_KEY, JSON.stringify(finance));
   }, [finance]);
   // Sincroniza (sem duplicar) as tarefas ligadas a um registo de outro módulo (medicamento, consulta…).
   // source = {type,id}; desired = [{...tarefa, key, keepDue}]; legacyIds = ids antigos guardados no registo.
@@ -2718,6 +2760,34 @@ export default function App() {
   const financeRef = useRef(finance);
   financeRef.current = finance;
   const bridgeApply = useCallback((link) => applyLink({ finance: financeRef.current, setFinance, setHealth, updateHydration, createTask: addTaskDirect, generateMealPlan }, link), [updateHydration, addTaskDirect]);
+  const planWithAI = useCallback(async (kind, context) => {
+    const weekly = kind === "weekly";
+    const extra = weekly
+      ? `Concluídas nos últimos 7 dias: ${tasksRef.current.filter((x) => x.status === "concluido" && x.completedAt && Date.now() - new Date(x.completedAt).getTime() < 7 * 86400000).length}; abertas em atraso: ${tasksRef.current.filter((x) => x.status !== "concluido" && x.status !== "cancelado" && x.dueAt && new Date(x.dueAt) < new Date()).length}.`
+      : "";
+    const prompt = `${context}\n${extra}\n\n${weekly
+      ? "Faz uma revisão curta da semana (o que correu bem, o que ficou por fazer, 3 prioridades para a próxima semana)."
+      : "Propõe um plano para hoje: ordem sugerida das tarefas em blocos de tempo realistas, encaixando os medicamentos, e 1 conselho. Máximo 8 linhas."}\nResponde em JSON: {"texto": "..."} em português de Portugal, texto simples com quebras de linha.`;
+    const out = await generateWithFallback(prompt, { maxTokens: 700, think: false, schema: { type: "OBJECT", properties: { texto: { type: "STRING" } }, required: ["texto"] } });
+    try { return JSON.parse(out).texto || out; } catch (e) { return out; }
+  }, []);
+  const scanReceipt = useCallback(async (image, categoryNames) => {
+    const prompt = `Lê este recibo/fatura. Devolve JSON: {"amount": total pago como número (ponto decimal), "date": "AAAA-MM-DD" ou "", "merchant": nome do estabelecimento, "category": exatamente um destes nomes ou "": ${categoryNames.join(" | ")}}. Se não conseguires ler um campo, deixa-o vazio ou 0.`;
+    const schema = { type: "OBJECT", properties: { amount: { type: "NUMBER" }, date: { type: "STRING" }, merchant: { type: "STRING" }, category: { type: "STRING" } }, required: ["amount", "date", "merchant", "category"] };
+    const raw = await generateWithFallback(prompt, { image, schema, maxTokens: 400, think: false });
+    const r = JSON.parse(raw);
+    return { amount: Number(r.amount) || 0, date: r.date || "", merchant: String(r.merchant || "").slice(0, 80), category: r.category || "" };
+  }, []);
+  const takeMed = useCallback((medId, time) => setHealth((h) => recordMed(h, medId, isoOf(new Date()), time, "taken")), []);
+  const goalMetrics = useMemo(() => {
+    const ws = [...((health && health.vitals) || [])].filter((v) => v.weight).sort((a, b) => (a.at > b.at ? 1 : -1));
+    return {
+      latestWeight: ws.length ? Number(ws[ws.length - 1].weight) : null,
+      savingsGoals: (finance.goals || []).map((g) => ({ id: g.id, name: g.name })),
+      savedCents: (id) => goalSaved(finance, id),
+      targetCents: (id) => { const g = (finance.goals || []).find((x) => x.id === id); return g ? g.targetCents : 0; },
+    };
+  }, [health, finance]);
   const bridgeNavigate = useCallback((moduleId) => setModuleId(moduleId), []);
 
   const importHealth = useCallback((incoming) => {
@@ -2955,6 +3025,8 @@ export default function App() {
         onDismiss={dismissInstallBanner}
       />
 
+      <StatusBanners hasData={tasks.length > 0 || (health && Object.keys(health).length > 0) || (finance && (finance.transactions || []).length > 0)} onOpenBackup={() => { setModuleId("tarefas"); setView("backup"); }} />
+
       {isNative && <NativeSetupBanner status={nativeInfo} onOpen={() => setShowNativeSettings(true)} />}
 
       <NotificationBanner
@@ -2964,8 +3036,9 @@ export default function App() {
       />
 
       <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-28">
-        {moduleId === "objetivos" && <GoalsView goals={goals} setGoals={setGoals} tasks={tasks} onCreateTask={addTaskDirect} onStructure={structureGoal} aiAvailable={!!GEMINI_API_KEY} bridge={{ apply: bridgeApply, navigate: bridgeNavigate, currency: finance.currency }} />}
-        {moduleId === "financas" && <FinanceView fin={finance} setFin={setFinance} onCreateTask={addTaskDirect} />}
+        {moduleId === "hoje" && <TodayView tasks={tasks} health={health} finance={finance} goals={goals} onComplete={(id) => changeStatus(id, "concluido")} onTakeMed={takeMed} onOpenModule={setModuleId} aiAvailable={aiReady()} onPlan={planWithAI} />}
+        {moduleId === "objetivos" && <GoalsView metrics={goalMetrics} goals={goals} setGoals={setGoals} tasks={tasks} onCreateTask={addTaskDirect} onStructure={structureGoal} aiAvailable={aiReady()} bridge={{ apply: bridgeApply, navigate: bridgeNavigate, currency: finance.currency }} />}
+        {moduleId === "financas" && <FinanceView fin={finance} setFin={setFinance} onCreateTask={addTaskDirect} onReceipt={aiReady() ? scanReceipt : null} />}
         {moduleId === "saude" && <HealthView health={health} onChange={updateHydration} onAdd={addWater} onRemove={removeWater} onTest={isNative ? nativeTestWater : null} wellness={{ health, setHealth, tasks, generateMealPlan, onCreateTask: addTaskDirect, onDeleteTasks: deleteTasksByIds, onSyncTasks: syncSourceTasks, onOpenAttachment: openAttachment, addExpense }} />}
         {moduleId === "tarefas" && view === "dashboard" && <DashboardView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}
         {moduleId === "tarefas" && view === "kanban" && <KanbanView tasks={tasks} filters={filters} setFilters={setFilters} activeQuadrant={activeQuadrant} setActiveQuadrant={setActiveQuadrant} {...cardHandlers} />}

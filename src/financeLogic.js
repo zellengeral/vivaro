@@ -290,3 +290,77 @@ export function mergeFinance(fin, incoming) {
     transactions: mergeBy(fin.transactions, inc.transactions), recurrences: mergeBy(fin.recurrences, inc.recurrences),
     budgets: mergeBy(fin.budgets, inc.budgets), goals: mergeBy(fin.goals, inc.goals), goalDeposits: mergeBy(fin.goalDeposits, inc.goalDeposits) };
 }
+
+/* ------------------------------ análise e importação ------------------------------ */
+// Despesas do mês agrupadas na categoria de topo (subcategorias somam no pai), ordenadas por valor.
+export function categoryBreakdown(fin, key) {
+  const parentOf = (id) => { const c = fin.categories.find((x) => x.id === id); return c && c.parentId ? c.parentId : id; };
+  const m = {};
+  fin.transactions.forEach((tx) => {
+    if (tx.type !== "expense" || monthOf(tx.date) !== key) return;
+    const id = tx.categoryId ? parentOf(tx.categoryId) : null;
+    m[id] = (m[id] || 0) + tx.amountCents;
+  });
+  return Object.entries(m).map(([id, cents]) => ({ id: id === "null" ? null : id, name: id === "null" ? null : (fin.categories.find((c) => c.id === id) || {}).name || null, cents }))
+    .sort((a, b) => b.cents - a.cents);
+}
+export function monthCompare(fin, key) {
+  const a = monthResult(fin, key), b = monthResult(fin, addMonthKey(key, -1));
+  return { expense: a.expenseAll, prevExpense: b.expenseAll, income: a.incomeAll, prevIncome: b.incomeAll };
+}
+
+// CSV de extrato bancário → [{date, description, cents}] (cents com sinal: negativo = despesa)
+export function parseCsv(text) {
+  const clean = String(text || "").replace(/^\uFEFF/, "");
+  const first = clean.split(/\r?\n/).find((l) => l.trim()) || "";
+  const delim = (first.match(/;/g) || []).length >= (first.match(/,/g) || []).length && first.includes(";") ? ";" : first.includes("\t") ? "\t" : ",";
+  const rows = []; let cur = [], cell = "", q = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (q) { if (ch === '"') { if (clean[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === delim) { cur.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && clean[i + 1] === "\n") i++; cur.push(cell); cell = ""; if (cur.some((c) => c.trim())) rows.push(cur); cur = []; }
+    else cell += ch;
+  }
+  cur.push(cell); if (cur.some((c) => c.trim())) rows.push(cur);
+  if (!rows.length) return { rows: [], skipped: 0 };
+  const norm = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  const head = rows[0].map(norm);
+  const find = (...names) => head.findIndex((h) => names.some((n) => h.includes(n)));
+  let iDate = find("data mov", "data", "date"), iDesc = find("descri", "movimento", "detalhe", "memo", "description"), iAmt = find("montante", "valor", "amount", "importe");
+  const iDeb = find("debito", "debit"), iCred = find("credito", "credit");
+  const hasHeader = iDate >= 0 && (iAmt >= 0 || iDeb >= 0 || iCred >= 0);
+  const body = hasHeader ? rows.slice(1) : rows;
+  if (!hasHeader) { iDate = 0; iDesc = 1; iAmt = 2; }
+  const parseDate = (s) => {
+    const x = String(s || "").trim();
+    let m = x.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/); if (m) return `${m[1]}-${p2(+m[2])}-${p2(+m[3])}`;
+    m = x.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/); if (m) return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${p2(+m[2])}-${p2(+m[1])}`;
+    return null;
+  };
+  const out = []; let skipped = 0;
+  body.forEach((r) => {
+    const date = parseDate(r[iDate]);
+    let cents = 0;
+    if (iAmt >= 0 && String(r[iAmt] || "").trim()) cents = toCents(r[iAmt]);
+    else { cents = (iCred >= 0 ? toCents(r[iCred]) : 0) - Math.abs(iDeb >= 0 ? toCents(r[iDeb]) : 0); }
+    if (!date || !cents) { skipped++; return; }
+    out.push({ date, description: String(r[iDesc] || "").trim().slice(0, 120), cents });
+  });
+  return { rows: out, skipped };
+}
+
+// Cria transações numa conta; ignora duplicados (mesma data+valor+descrição+conta).
+export function importCsvRows(fin, rows, accountId, categoryId = null) {
+  const seen = new Set(fin.transactions.filter((x) => x.accountId === accountId).map((x) => `${x.date}|${x.type === "income" ? x.amountCents : -x.amountCents}|${x.description}`));
+  let next = fin, added = 0, dup = 0;
+  rows.forEach((r) => {
+    const k = `${r.date}|${r.cents}|${r.description}`;
+    if (seen.has(k)) { dup++; return; }
+    seen.add(k);
+    next = addTransaction(next, { type: r.cents > 0 ? "income" : "expense", amountCents: Math.abs(r.cents), date: r.date, accountId, description: r.description, categoryId: null, status: r.date > todayISO() ? "planned" : "done" });
+    added++;
+  });
+  return { fin: next, added, dup };
+}

@@ -4,6 +4,9 @@ name: Gerar APK do Vivaro
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write   # necessário para publicar o APK numa Release
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,25 +26,44 @@ jobs:
       - name: Instalar dependências
         run: npm install --no-audit --no-fund
 
+      - name: Testes automáticos
+        run: npm test
+
       - name: Compilar a app web (para dentro do APK)
         env:
           VITE_BASE: "./"
-          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Com proxy (variável AI_PROXY_URL) a chave NÃO entra no APK; sem proxy usa o secret GEMINI_API_KEY como antes.
+          VITE_AI_PROXY_URL: ${{ vars.AI_PROXY_URL }}
+          VITE_GEMINI_API_KEY: ${{ vars.AI_PROXY_URL == '' && secrets.GEMINI_API_KEY || '' }}
         run: npm run build
 
       - name: Criar o projeto Android
         run: npx cap add android
 
       - name: Aplicar o código nativo do Vivaro
-        run: python3 native/apply-android.py
+        env:
+          # versionCode sobe a cada execução (100 + nº da execução) → o Android aceita sempre como atualização
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          export VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          python3 native/apply-android.py
 
       - name: Sincronizar a app web com o Android
         run: npx cap sync android
 
       - name: Usar a chave de assinatura fixa (permite atualizar sem desinstalar)
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           mkdir -p ~/.android
-          cp native/vivaro-debug.keystore ~/.android/debug.keystore
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Chave: secret DEBUG_KEYSTORE_BASE64"
+          else
+            cp native/vivaro-debug.keystore ~/.android/debug.keystore
+            echo "Chave: native/vivaro-debug.keystore (do repositório)"
+          fi
+          keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -i "fingerprint"
 
       - name: Compilar o APK
         working-directory: android
@@ -50,8 +72,22 @@ jobs:
       - name: Renomear o APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk vivaro.apk
 
+      - name: Mostrar versão e assinatura do APK (compare com a instalada)
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/aapt2 dump badging vivaro.apk | grep -E "package:" | sed 's/ platformBuildVersion.*//'
+          $BT/apksigner verify --print-certs vivaro.apk | grep -E "SHA-256|SHA-1"
+
       - uses: actions/upload-artifact@v4
         with:
           name: vivaro-apk
           path: vivaro.apk
           retention-days: 30
+
+      - name: Publicar numa Release do GitHub (descarregável no telemóvel)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          TAG="v${VER}-build${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" vivaro.apk --title "Vivaro $VER (build $GITHUB_RUN_NUMBER)" --notes "APK de depuração assinado com a chave fixa do projeto. Instala por cima da versão anterior." || echo "Release não criada (verifique Settings → Actions → Workflow permissions: Read and write)."
