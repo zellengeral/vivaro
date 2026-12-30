@@ -193,3 +193,6 @@ Limites: a biblioteca de refeições e os nomes dos ingredientes estão só em p
 
 ## v1.13.1
 - Compilação com Health Connect: sobe `compileSdk` para 36, o Android Gradle Plugin para 8.9.1 e (se preciso) o Gradle para 8.11.1, só quando o Health Connect entra no APK. Variáveis opcionais VIVARO_COMPILE_SDK / VIVARO_AGP_VERSION. O resumo de erros passa a incluir as linhas «Dependency … requires».
+
+## v1.13.2
+- Corrige o erro de compilação do Health Connect: o método `requestPermissions` do plugin colidia com o da classe Plugin do Capacitor; passou a `requestHealth`.

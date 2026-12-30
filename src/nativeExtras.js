@@ -14,7 +14,7 @@ export const hcStatus = async () => {
   if (!isNative) return { available: false, unsupported: true, granted: false };
   try { return await Health.status(); } catch (e) { return { available: false, pluginMissing: true, granted: false, error: String((e && e.message) || e) }; }
 };
-export const hcRequest = () => safe(() => Health.requestPermissions(), { granted: false });
+export const hcRequest = () => safe(() => Health.requestHealth(), { granted: false });
 export const hcRead = (days = 30) => safe(() => Health.read({ days }), null);
 export const hcOpenInstall = () => safe(() => Health.openInstall(), null);
 export const hcOpenSettings = () => safe(() => Health.openSettings(), null);

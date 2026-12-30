@@ -64,7 +64,7 @@ class HealthConnectPlugin : Plugin() {
     }
 
     @PluginMethod
-    fun requestPermissions(call: PluginCall) {
+    fun requestHealth(call: PluginCall) {
         try {
             val intent = PermissionController.createRequestPermissionResultContract().createIntent(context, perms)
             startActivityForResult(call, intent, "permissionsResult")
