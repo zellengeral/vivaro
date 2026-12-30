@@ -25,6 +25,8 @@ import { safeSet, markBackup, aiEnabled, encryptJson, decryptJson, SCHEMA_VERSIO
 import { answerLocal, completionQuery } from "./intents.js";
 import { findTemplate, learnTemplate, templateResult, templateCandidates } from "./templates.js";
 import { bestSemantic } from "./semantic.js";
+import { getEngine, setRemoteHandlers } from "./sync/instance.js";
+import { SyncPanel } from "./SyncUI.jsx";
 import { applyHabitTime } from "./habits.js";
 import { StatusBanners, SecuritySection } from "./SafetyUI.jsx";
 import { notify, askConfirm, askInput } from "./dialogs.jsx";
@@ -1879,7 +1881,7 @@ function NativeSetupBanner({ status, onOpen }) {
 /* ------------------------------------------------------------------ */
 /*  Theme toggle switch                                                */
 /* ------------------------------------------------------------------ */
-function AccountView({ theme, onToggleTheme, onClose, onSettings, onBackup, onAbout }) {
+function AccountView({ theme, onToggleTheme, onClose, onSettings, onBackup, onAbout, onSync }) {
   const dark = theme === "dark";
   const Row = ({ icon: Icon, title, sub, onClick, right }) => (
     <div role="button" tabIndex={0} onClick={onClick} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }} className="w-full flex items-center gap-3 p-3.5 rounded-2xl text-left cursor-pointer" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
@@ -1901,6 +1903,7 @@ function AccountView({ theme, onToggleTheme, onClose, onSettings, onBackup, onAb
         </div>
         <Row icon={dark ? Moon : Sun} title={t("Aparência")} sub={dark ? t("Tema escuro") : t("Tema claro")} onClick={onToggleTheme} right={<span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}><ThemeToggle theme={theme} onToggle={onToggleTheme} /></span>} />
         <Row icon={Settings} title={t("Definições")} sub={t("Idioma, notificações e alarmes")} onClick={onSettings} />
+        <Row icon={Smartphone} title={t("Sincronização")} sub={getEngine().isLinked() ? t("Ligado a outro dispositivo") : t("Use o Vivaro também no computador")} onClick={onSync} />
         <Row icon={DatabaseBackup} title={t("Backup e segurança")} sub={t("Exportar, restaurar, PIN e IA")} onClick={onBackup} />
         <Row icon={Sparkles} title={t("Sobre o Vivaro")} sub={t("Funcionalidades e versão")} onClick={onAbout} />
       </div>
@@ -2610,6 +2613,7 @@ export default function App() {
   const [moduleId, setModuleId] = useState("hoje");
   const [showBackup, setShowBackup] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
+  const [showSync, setShowSync] = useState(false);
   const fromAccount = useRef(false);
   const openFromAccount = (fn) => { fromAccount.current = true; setShowAccount(false); fn(); };
   const backFromSub = () => { if (fromAccount.current) { fromAccount.current = false; setShowAccount(true); } };
@@ -2641,6 +2645,7 @@ export default function App() {
   useEffect(() => {
     if (!loaded) return;
     safeSet(STORAGE_KEY, JSON.stringify(tasks));
+    getEngine().notify("tasks", tasks);
   }, [tasks, loaded]);
 
   useEffect(() => {
@@ -2830,18 +2835,29 @@ export default function App() {
   /* ---------------- Saúde / Hidratação ---------------- */
   useEffect(() => {
     safeSet(HEALTH_KEY, JSON.stringify(health));
+    getEngine().notify("health", health);
   }, [health]);
 
   /* ---------------- Objetivos ---------------- */
   useEffect(() => {
     safeSet(GOALS_KEY, JSON.stringify(goals));
+    getEngine().notify("goals", goals);
   }, [goals]);
   const importGoals = useCallback((incoming) => setGoals((g) => mergeGoals(g, incoming)), []);
 
   /* ---------------- Finanças ---------------- */
   useEffect(() => {
     safeSet(FIN_KEY, JSON.stringify(finance));
+    getEngine().notify("finance", finance);
   }, [finance]);
+  // Sincronização com outros dispositivos: alterações recebidas entram no estado; o motor arranca quando tudo está carregado.
+  useEffect(() => {
+    if (!loaded) return undefined;
+    setRemoteHandlers({ tasks: (v) => setTasks(v.map(normalizeTask)), health: (v) => setHealth(normalizeHx(v)), finance: (v) => setFinance(normalizeFinance(v)), goals: (v) => setGoals(v) });
+    const e = getEngine(); e.start();
+    const vis = () => { if (!document.hidden) e.sync(); }; document.addEventListener("visibilitychange", vis);
+    return () => { document.removeEventListener("visibilitychange", vis); e.stop(); };
+  }, [loaded]);
   // Sincroniza (sem duplicar) as tarefas ligadas a um registo de outro módulo (medicamento, consulta…).
   // source = {type,id}; desired = [{...tarefa, key, keepDue}]; legacyIds = ids antigos guardados no registo.
   const syncSourceTasks = useCallback((source, desired, legacyIds = []) => {
@@ -3172,6 +3188,7 @@ export default function App() {
             onClose={() => { fromAccount.current = false; setShowAccount(false); }}
             onSettings={() => openFromAccount(() => setShowNativeSettings(true))}
             onBackup={() => openFromAccount(() => setShowBackup(true))}
+            onSync={() => openFromAccount(() => setShowSync(true))}
             onAbout={() => openFromAccount(() => setShowAbout(true))} />
         )}
         {showBackup && (
@@ -3189,6 +3206,7 @@ export default function App() {
       )}
       {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
       {noteViewer && <NoteViewer note={noteViewer} onClose={() => setNoteViewer(null)} />}
+      {showSync && <SyncPanel onClose={() => { setShowSync(false); backFromSub(); }} />}
       {showAbout && <AboutModal onClose={() => { setShowAbout(false); backFromSub(); }} />}
       {showNativeSettings && <SettingsModal status={nativeInfo} onRefresh={refreshNative} onClose={() => { setShowNativeSettings(false); backFromSub(); }} lang={lang} onLang={changeLang} />}
       {flash && (

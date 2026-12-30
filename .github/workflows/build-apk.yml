@@ -10,7 +10,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      VIVARO_HC_VERSION: ${{ vars.VIVARO_HC_VERSION }}
+      VIVARO_MEDIAPIPE_VERSION: ${{ vars.VIVARO_MEDIAPIPE_VERSION }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +37,7 @@ jobs:
           VITE_BASE: "./"
           # Com proxy (variável AI_PROXY_URL) a chave NÃO entra no APK; sem proxy usa o secret GEMINI_API_KEY como antes.
           VITE_AI_PROXY_URL: ${{ vars.AI_PROXY_URL }}
+          VITE_SYNC_URL: ${{ vars.SYNC_URL }}
           VITE_GEMINI_API_KEY: ${{ vars.AI_PROXY_URL == '' && secrets.GEMINI_API_KEY || '' }}
         run: npm run build
 
@@ -82,20 +86,40 @@ jobs:
         id: full
         continue-on-error: true
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
-
-      # Plano B: se a compilação com os extras falhar, gera o APK sem eles (como na v1.9) para nunca ficar sem versão instalável.
-      - name: Plano B — compilar sem embeddings nem Health Connect
-        if: steps.full.outcome == 'failure'
         run: |
-          echo "::warning::A compilação com embeddings/Health Connect falhou. A gerar o APK sem esses extras (veja o log do passo anterior)."
-          rm -rf android
-          npx cap add android
-          export VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          VIVARO_EXTRAS=0 python3 native/apply-android.py
-          npx cap sync android
-          cd android && ./gradlew assembleDebug --no-daemon
-          echo "APK gerado SEM extras nativos (plano B)." >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee ../build-all.log
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            { echo '### ❌ Falhou a compilação com embeddings + Health Connect'; echo '```';
+              grep -nE "^e: |error:|What went wrong|Could not (find|resolve|get)|Execution failed|Unresolved reference|Duplicate class|Manifest merger|minSdk" ../build-all.log | head -40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $RC
+
+      # Planos B (por ordem): só Health Connect → só embeddings → sem extras. O resumo da execução mostra o erro de cada tentativa.
+      - name: Plano B1 — Health Connect + leitor de QR
+        id: t2
+        if: steps.full.outcome == 'failure'
+        continue-on-error: true
+        run: native/build-tier.sh hc,qr
+      - name: Plano B2 — embeddings + leitor de QR
+        id: t3
+        if: steps.full.outcome == 'failure' && steps.t2.outcome == 'failure'
+        continue-on-error: true
+        run: native/build-tier.sh ml,qr
+      - name: Plano B3 — sem extras nativos
+        if: steps.full.outcome == 'failure' && steps.t2.outcome == 'failure' && steps.t3.outcome == 'failure'
+        run: native/build-tier.sh 0
+
+      - name: Que extras entraram neste APK?
+        if: always()
+        run: |
+          if [ "${{ steps.full.outcome }}" = "success" ]; then R="embeddings + Health Connect"
+          elif [ "${{ steps.t2.outcome }}" = "success" ]; then R="Health Connect + leitor de QR (embeddings falharam)"
+          elif [ "${{ steps.t3.outcome }}" = "success" ]; then R="embeddings + leitor de QR (Health Connect falhou)"
+          else R="nenhum (plano B3)"; fi
+          echo "## Extras neste APK: $R" >> "$GITHUB_STEP_SUMMARY"
+          echo "Extras neste APK: $R"
 
       - name: Renomear o APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk vivaro.apk

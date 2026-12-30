@@ -180,3 +180,13 @@ Limites: a biblioteca de refeições e os nomes dos ingredientes estão só em p
 
 ## v1.12.0
 - Cabeçalho simplificado: o botão «Minha conta» (👤) reúne Aparência (tema), Definições, Backup e segurança e Sobre. Saem do cabeçalho o interruptor de tema, o backup e as definições.
+
+## v1.12.1
+- Workflow: planos B por camadas (Health Connect / embeddings / nenhum) e o erro de cada compilação aparece no **resumo da execução** (página da execução no GitHub → Summary). Variáveis opcionais VIVARO_HC_VERSION e VIVARO_MEDIAPIPE_VERSION.
+
+## v1.13.0 — Sincronização por QR (telemóvel ⇄ computador) com Cloudflare
+- **Motor** (`src/sync/`): junção por item (cada tarefa/transação/registo tem data de alteração; ganha a mais recente; apagar = lápide), cifra de ponta a ponta (AES-GCM; emparelhamento ECDH P-256 com código de verificação de 6 dígitos), anexos grandes ficam locais.
+- **Servidor** (`server/sync/`): Worker + Durable Object da Cloudflare; guarda só blocos cifrados. Publicação pelo workflow «Publicar servidor de sincronização» (ver `server/sync/LEIA-ME.md`).
+- **QR**: gerador próprio (`src/sync/qr.js`, validado com um descodificador independente). No telemóvel, leitor de QR do Google (Play Services) como extra nativo `qr`; sem ele, escreve-se o código.
+- **UI**: Minha conta → Sincronização.
+- **Não testado** (sem Cloudflare nem Android reais aqui): publicação do Worker, WebSocket em produção, leitor de QR nativo, câmara, e o uso real com dados grandes.
