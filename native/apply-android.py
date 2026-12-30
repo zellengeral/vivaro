@@ -19,6 +19,9 @@ FL = {"ml", "hc", "qr"} if _f in ("all", "1") else (set() if _f in ("0", "", "no
 ML, HC, QR = "ml" in FL, "hc" in FL, "qr" in FL
 EXTRAS = bool(FL)
 KOTLIN_VERSION = "2.0.21"
+# O Health Connect 1.1.0 (nov. 2025) exige compileSdk 36 e AGP ≥ 8.9.1; só se mexe nisto quando o HC entra no APK.
+COMPILE_SDK = os.environ.get("VIVARO_COMPILE_SDK") or "36"
+AGP_VERSION = os.environ.get("VIVARO_AGP_VERSION") or "8.9.1"
 HC_VERSION = os.environ.get("VIVARO_HC_VERSION") or "1.1.0"          # pode ser alterada pela variável de repositório VIVARO_HC_VERSION
 MEDIAPIPE_VERSION = os.environ.get("VIVARO_MEDIAPIPE_VERSION") or "0.10.21"
 
@@ -134,6 +137,20 @@ if EXTRAS:
         t1 = re.sub(r"(classpath\s+['\"]com\.android\.tools\.build:gradle:[^'\"]+['\"])", r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:" + KOTLIN_VERSION + "'", t0, count=1)
         if t1 == t0: sys.exit("android/build.gradle com formato inesperado (classpath do Android Gradle Plugin não encontrado)")
         top.write_text(t1); print("gradle: plugin Kotlin")
+    if HC:
+        t_ = top.read_text(); t2_ = re.sub(r"(com\.android\.tools\.build:gradle:)[0-9][^'\"]*", r"\g<1>" + AGP_VERSION, t_, count=1)
+        if t2_ != t_: top.write_text(t2_); print("AGP ->", AGP_VERSION)
+        vg_ = AND / "variables.gradle"
+        if vg_.exists():
+            v_ = vg_.read_text(); v2_ = re.sub(r"compileSdkVersion\s*=\s*\d+", "compileSdkVersion = " + COMPILE_SDK, v_)
+            if v2_ != v_: vg_.write_text(v2_); print("compileSdkVersion ->", COMPILE_SDK)
+        gp_ = AND / "gradle.properties"; gtxt = gp_.read_text() if gp_.exists() else ""
+        if "suppressUnsupportedCompileSdk" not in gtxt: gp_.write_text(gtxt.rstrip() + "\nandroid.suppressUnsupportedCompileSdk=" + COMPILE_SDK + "\n"); print("gradle.properties: suppressUnsupportedCompileSdk")
+        wp_ = AND / "gradle" / "wrapper" / "gradle-wrapper.properties"
+        if wp_.exists():
+            w_ = wp_.read_text(); m_ = re.search(r"gradle-(\d+)\.(\d+)(?:\.(\d+))?-", w_)
+            if m_ and (int(m_.group(1)), int(m_.group(2))) < (8, 11):
+                wp_.write_text(re.sub(r"gradle-[0-9.]+-(bin|all)", r"gradle-8.11.1-\1", w_)); print("Gradle wrapper -> 8.11.1")
     app_g = APP / "build.gradle"; g1 = app_g.read_text()
     deps = []
     if ML: deps.append(f"    implementation 'com.google.mediapipe:tasks-text:{MEDIAPIPE_VERSION}'")

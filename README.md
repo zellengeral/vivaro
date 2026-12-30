@@ -190,3 +190,6 @@ Limites: a biblioteca de refeições e os nomes dos ingredientes estão só em p
 - **QR**: gerador próprio (`src/sync/qr.js`, validado com um descodificador independente). No telemóvel, leitor de QR do Google (Play Services) como extra nativo `qr`; sem ele, escreve-se o código.
 - **UI**: Minha conta → Sincronização.
 - **Não testado** (sem Cloudflare nem Android reais aqui): publicação do Worker, WebSocket em produção, leitor de QR nativo, câmara, e o uso real com dados grandes.
+
+## v1.13.1
+- Compilação com Health Connect: sobe `compileSdk` para 36, o Android Gradle Plugin para 8.9.1 e (se preciso) o Gradle para 8.11.1, só quando o Health Connect entra no APK. Variáveis opcionais VIVARO_COMPILE_SDK / VIVARO_AGP_VERSION. O resumo de erros passa a incluir as linhas «Dependency … requires».

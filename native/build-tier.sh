@@ -21,7 +21,7 @@ if [ "$RC" -ne 0 ]; then
   {
     echo "### ❌ Falhou a compilação com extras = \`$FLAGS\`"
     echo '```'
-    grep -nE "^e: |error:|What went wrong|Could not (find|resolve|get)|Execution failed|Unresolved reference|Duplicate class|Manifest merger|minSdk" ../build-"$FLAGS".log | head -40
+    grep -nE -A3 "^e: |error:|What went wrong|Could not (find|resolve|get)|Execution failed|Unresolved reference|Duplicate class|Manifest merger|Dependency .* requires|compile against|Android Gradle plugin|is currently compiled|Recommended action" ../build-"$FLAGS".log | head -40
     echo '```'
   } >> "$GITHUB_STEP_SUMMARY"
 fi
